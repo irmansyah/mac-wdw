@@ -1,0 +1,192 @@
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use super::window::WindowId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    pub const fn new(x: f64, y: f64, w: f64, h: f64) -> Self {
+        Self { x, y, w, h }
+    }
+    pub fn right(&self) -> f64 {
+        self.x + self.w
+    }
+    pub fn bottom(&self) -> f64 {
+        self.y + self.h
+    }
+    pub fn center(&self) -> (f64, f64) {
+        (self.x + self.w / 2.0, self.y + self.h / 2.0)
+    }
+    /// Shrinks the rect by the given insets (never below 1x1).
+    pub fn inset(&self, left: f64, top: f64, right: f64, bottom: f64) -> Rect {
+        Rect::new(
+            self.x + left,
+            self.y + top,
+            (self.w - left - right).max(1.0),
+            (self.h - top - bottom).max(1.0),
+        )
+    }
+    /// True when every edge is within `tol` pixels of `other`.
+    pub fn approx_eq(&self, other: &Rect, tol: f64) -> bool {
+        (self.x - other.x).abs() <= tol
+            && (self.y - other.y).abs() <= tol
+            && (self.w - other.w).abs() <= tol
+            && (self.h - other.h).abs() <= tol
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl FromStr for Direction {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "left" | "h" => Ok(Self::Left),
+            "right" | "l" => Ok(Self::Right),
+            "up" | "k" => Ok(Self::Up),
+            "down" | "j" => Ok(Self::Down),
+            _ => Err(format!("invalid direction '{s}' (left|right|up|down)")),
+        }
+    }
+}
+
+/// `Horizontal`: children are laid out side by side (i3 "splith").
+/// `Vertical`: children are stacked (i3 "splitv").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Orientation {
+    Horizontal,
+    Vertical,
+}
+
+impl Orientation {
+    pub fn flipped(self) -> Self {
+        match self {
+            Self::Horizontal => Self::Vertical,
+            Self::Vertical => Self::Horizontal,
+        }
+    }
+}
+
+impl FromStr for Orientation {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "horizontal" | "h" => Ok(Self::Horizontal),
+            "vertical" | "v" => Ok(Self::Vertical),
+            _ => Err(format!("invalid orientation '{s}' (horizontal|vertical)")),
+        }
+    }
+}
+
+/// How a container arranges its children.
+///
+/// * `horizontal` (left/right) and `vertical` (top/bottom) split the space.
+/// * `accordion-*` stacks all children on top of each other, offset by a small
+///   padding so every window stays reachable (focused one is raised).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerLayout {
+    pub orientation: Orientation,
+    pub accordion: bool,
+}
+
+impl FromStr for ContainerLayout {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (orientation, accordion) = match s.trim().to_ascii_lowercase().as_str() {
+            "horizontal" | "h" | "left-right" | "splith" => (Orientation::Horizontal, false),
+            "vertical" | "v" | "top-bottom" | "splitv" => (Orientation::Vertical, false),
+            "accordion-horizontal" | "accordion-h" | "h-accordion" => (Orientation::Horizontal, true),
+            "accordion-vertical" | "accordion-v" | "v-accordion" | "stacking" | "stacked" => {
+                (Orientation::Vertical, true)
+            }
+            other => {
+                return Err(format!(
+                    "invalid layout '{other}' (horizontal | vertical | accordion-horizontal | accordion-vertical)"
+                ))
+            }
+        };
+        Ok(Self { orientation, accordion })
+    }
+}
+
+fn overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
+    (a1.min(b1) - a0.max(b0)).max(0.0)
+}
+
+/// Finds the window adjacent to `from` in direction `dir`, using laid-out rects.
+pub fn neighbor(rects: &[(WindowId, Rect)], from: WindowId, dir: Direction) -> Option<WindowId> {
+    let cur = rects.iter().find(|(id, _)| *id == from)?.1;
+    let (cx, cy) = cur.center();
+    const EPS: f64 = 1.0;
+
+    rects
+        .iter()
+        .filter(|(id, _)| *id != from)
+        .filter_map(|(id, r)| {
+            let (ahead, ov, dist) = match dir {
+                Direction::Right => (
+                    r.x >= cur.right() - EPS,
+                    overlap(cur.y, cur.bottom(), r.y, r.bottom()),
+                    r.x - cur.right(),
+                ),
+                Direction::Left => (
+                    r.right() <= cur.x + EPS,
+                    overlap(cur.y, cur.bottom(), r.y, r.bottom()),
+                    cur.x - r.right(),
+                ),
+                Direction::Down => (
+                    r.y >= cur.bottom() - EPS,
+                    overlap(cur.x, cur.right(), r.x, r.right()),
+                    r.y - cur.bottom(),
+                ),
+                Direction::Up => (
+                    r.bottom() <= cur.y + EPS,
+                    overlap(cur.x, cur.right(), r.x, r.right()),
+                    cur.y - r.bottom(),
+                ),
+            };
+            if ahead && ov > 0.0 {
+                let (rx, ry) = r.center();
+                let center_dist = (rx - cx).hypot(ry - cy);
+                Some((*id, dist.max(0.0), center_dist))
+            } else {
+                None
+            }
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
+        .map(|t| t.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighbor_picks_adjacent() {
+        let rects = vec![
+            (1, Rect::new(0.0, 0.0, 100.0, 100.0)),
+            (2, Rect::new(100.0, 0.0, 100.0, 50.0)),
+            (3, Rect::new(100.0, 50.0, 100.0, 50.0)),
+        ];
+        assert_eq!(neighbor(&rects, 1, Direction::Right), Some(2));
+        assert_eq!(neighbor(&rects, 2, Direction::Down), Some(3));
+        assert_eq!(neighbor(&rects, 3, Direction::Left), Some(1));
+        assert_eq!(neighbor(&rects, 1, Direction::Left), None);
+    }
+}

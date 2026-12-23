@@ -1,0 +1,26 @@
+use anyhow::Result;
+
+use crate::domain::geometry::Rect;
+use crate::domain::monitor::Monitor;
+use crate::domain::mouse::Pointer;
+use crate::domain::window::{WindowId, WindowInfo};
+
+/// Everything the window manager needs from the operating system.
+pub trait WindowBackend {
+    /// All manageable windows currently known to the OS.
+    fn windows(&mut self) -> Result<Vec<WindowInfo>>;
+    fn focused_window(&mut self) -> Option<WindowId>;
+    /// Pointer position and primary-button state (None if unknown).
+    fn pointer(&mut self) -> Option<Pointer>;
+    /// All active displays (full bounds, global coordinates).
+    fn monitors(&mut self) -> Vec<Monitor>;
+    fn set_frame(&mut self, id: WindowId, frame: Rect) -> Result<()>;
+    /// Cheap move without resizing (used while dragging).
+    fn move_to(&mut self, id: WindowId, x: f64, y: f64) -> Result<()>;
+    /// The window's frame as it is right now.
+    fn frame(&mut self, id: WindowId) -> Option<Rect>;
+    /// Park a window out of sight (workspace switching).
+    fn hide(&mut self, id: WindowId) -> Result<()>;
+    fn focus(&mut self, id: WindowId) -> Result<()>;
+    fn close(&mut self, id: WindowId) -> Result<()>;
+}
