@@ -5,10 +5,17 @@ use anyhow::{Context, Result};
 use crate::application::config::Config;
 use crate::application::layout_spec::TreeSpec;
 
-/// The sample config shipped with the binary (`mac-wdw config-init`).
+/// The sample config (`mac-wdw config-init`). Embedded in debug builds only.
+#[cfg(debug_assertions)]
 pub const DEFAULT_CONFIG: &str = include_str!("../../config.toml");
-/// The sample predefined window tree shipped with the binary.
+#[cfg(not(debug_assertions))]
+pub const DEFAULT_CONFIG: &str = "";
+
+/// The sample predefined window tree. Embedded in debug builds only.
+#[cfg(debug_assertions)]
 pub const DEFAULT_TREE: &str = include_str!("../../window_tree.json");
+#[cfg(not(debug_assertions))]
+pub const DEFAULT_TREE: &str = "";
 
 /// Resolution order: explicit path > `$MAC_WDW_CONFIG` > `~/.config/mac-wdw/config.toml`.
 pub fn config_path(explicit: Option<&Path>) -> PathBuf {
@@ -34,7 +41,7 @@ pub fn load(path: &Path) -> Result<Config> {
     match std::fs::read_to_string(path) {
         Ok(text) => parse(&text).with_context(|| format!("in {}", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            log::warn!("{} not found, using defaults (run `mac-wdw config-init`)", path.display());
+            log::warn!("{} not found, using defaults", path.display());
             Ok(Config::default())
         }
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
@@ -78,7 +85,11 @@ pub fn load_tree(config_path: &Path, config: &Config) -> Result<Option<TreeSpec>
 }
 
 /// Writes config.toml and window_tree.json (the latter only if missing, unless `force`).
+/// Only available in debug builds, which carry the sample files.
 pub fn init(path: &Path, force: bool) -> Result<Vec<PathBuf>> {
+    if !cfg!(debug_assertions) {
+        anyhow::bail!("config-init is only available in debug builds");
+    }
     if path.exists() && !force {
         anyhow::bail!("{} already exists (use --force to overwrite)", path.display());
     }
@@ -101,6 +112,7 @@ mod tests {
     use super::*;
     use crate::application::config::ListenerKind;
 
+    #[cfg(debug_assertions)]
     #[test]
     fn shipped_config_is_valid() {
         let c = parse(DEFAULT_CONFIG).unwrap();
@@ -114,6 +126,7 @@ mod tests {
         assert_eq!(c.rules[0].app_id.as_deref(), Some(r"^com\.apple\.Safari$"));
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn shipped_window_tree_is_valid() {
         let spec = parse_tree(DEFAULT_TREE).unwrap();
