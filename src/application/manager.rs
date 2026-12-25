@@ -522,30 +522,52 @@ impl WindowManager {
 
     fn focus_dir(&mut self, dir: Direction) -> Result<()> {
         let rects = self.current_rects();
-        match self.focused_tiled(&rects) {
-            Some(cur) => {
-                if let Some(t) = neighbor(&rects, cur, dir) {
-                    return self.focus_window(t);
-                }
+        let Some(cur) = self.focused_tiled(&rects) else {
+            // Only tiled windows keep the focus here; floating ones are ignored.
+            if !rects.is_empty() {
+                return self.focus_any();
             }
-            None if self.windows.values().any(|w| w.workspace == self.current) => return self.focus_any(),
-            None => {}
+            // Empty workspace: just go to the monitor in that direction.
+            if let Some(m) = resolve_monitor(&self.monitors, &MonitorTarget::Direction(dir), self.focused_monitor) {
+                self.focus_monitor_id(m);
+                self.focus_any_or_clear()?;
+            }
+            return Ok(());
+        };
+        if let Some(t) = neighbor(&rects, cur, dir) {
+            return self.focus_window(t);
         }
-        // Edge of this monitor: continue onto the neighbouring one.
-        if let Some(m) = resolve_monitor(&self.monitors, &MonitorTarget::Direction(dir), self.focused_monitor) {
-            self.focus_monitor_id(m);
-            self.focus_any_or_clear()?;
-        } else if matches!(dir, Direction::Right) {
-            // No monitor further right: wrap to the leftmost tiled window.
-            let leftmost = rects
-                .iter()
-                .min_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y)))
-                .map(|(id, _)| *id);
-            if let Some(id) = leftmost {
-                self.focus_window(id)?;
+
+        // Left/right continue onto the next monitor. Up/down stay in the workspace.
+        if matches!(dir, Direction::Left | Direction::Right) {
+            if let Some(m) = resolve_monitor(&self.monitors, &MonitorTarget::Direction(dir), self.focused_monitor) {
+                self.focus_monitor_id(m);
+                return self.focus_any_or_clear();
             }
         }
-        Ok(())
+
+        // Wrap around to the far side, staying in the same row or column.
+        let Some(c) = rects.iter().find(|(id, _)| *id == cur).map(|(_, r)| *r) else {
+            return Ok(());
+        };
+        let key = |r: &Rect| match dir {
+            Direction::Right => r.x,
+            Direction::Left => -r.right(),
+            Direction::Down => r.y,
+            Direction::Up => -r.bottom(),
+        };
+        let target = rects
+            .iter()
+            .filter(|(_, r)| match dir {
+                Direction::Left | Direction::Right => r.y < c.bottom() && c.y < r.bottom(),
+                Direction::Up | Direction::Down => r.x < c.right() && c.x < r.right(),
+            })
+            .min_by(|a, b| key(&a.1).total_cmp(&key(&b.1)))
+            .map(|(id, _)| *id);
+        match target {
+            Some(id) if id != cur => self.focus_window(id),
+            _ => Ok(()),
+        }
     }
 
     fn move_dir(&mut self, dir: Direction) -> Result<()> {
@@ -1275,6 +1297,24 @@ impl WindowManager {
             Command::Close { selector } => {
                 for id in self.select_nonempty(&selector)? {
                     self.backend.close(id)?;
+                }
+                None
+            }
+            Command::CloseOrQuit { selector } => {
+                let ids = self.select_nonempty(&selector)?;
+                let mut quitting = HashSet::new();
+                for &id in &ids {
+                    let Some(w) = self.windows.get(&id) else { continue };
+                    let (pid, app_id) = (w.pid, w.app_id.clone());
+                    let last = self.windows.values().filter(|w| w.pid == pid).all(|w| ids.contains(&w.id));
+                    // Finder stays running; without a bundle id we can only close.
+                    if last && !app_id.is_empty() && app_id != "com.apple.finder" {
+                        if quitting.insert(pid) {
+                            self.backend.quit(&app_id)?;
+                        }
+                    } else {
+                        self.backend.close(id)?;
+                    }
                 }
                 None
             }
@@ -2367,5 +2407,18 @@ mod tests {
         for id in 1..=3 {
             assert!((b.frame(id).w - 1000.0 / 3.0).abs() < 1e-6, "window {id}: {:?}", b.frame(id));
         }
+    }
+    #[test]
+    fn quits_the_app_only_with_its_last_window() {
+        let (mut m, b) = setup(Config::default());
+        b.add_window(1, "A", "");
+        b.add_window(2, "A", "");
+        b.0.borrow_mut().windows[1].pid = 1; // both belong to one process
+        m.sync().unwrap();
+        m.execute(Command::CloseOrQuit { selector: sel(&[1]) }).unwrap();
+        assert_eq!(b.count("quit"), 0);
+        m.sync().unwrap();
+        m.execute(Command::CloseOrQuit { selector: sel(&[2]) }).unwrap();
+        assert_eq!(b.count("quit com.test.a"), 1);
     }
 }

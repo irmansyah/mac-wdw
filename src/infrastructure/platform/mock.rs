@@ -153,4 +153,10 @@ impl WindowBackend for MockBackend {
         self.remove_window(id);
         Ok(())
     }
+    fn quit(&mut self, app_id: &str) -> Result<()> {
+        let mut s = self.0.borrow_mut();
+        s.log.push(format!("quit {app_id}"));
+        s.windows.retain(|w| w.app_id != app_id);
+        Ok(())
+    }
 }

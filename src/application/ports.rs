@@ -23,4 +23,6 @@ pub trait WindowBackend {
     fn hide(&mut self, id: WindowId) -> Result<()>;
     fn focus(&mut self, id: WindowId) -> Result<()>;
     fn close(&mut self, id: WindowId) -> Result<()>;
+    /// Asks an application to quit, as Cmd-Q would.
+    fn quit(&mut self, app_id: &str) -> Result<()>;
 }

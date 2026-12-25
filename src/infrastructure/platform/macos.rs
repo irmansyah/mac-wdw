@@ -397,4 +397,16 @@ impl WindowBackend for MacBackend {
         let button = copy_attr(el, "AXCloseButton").ok_or_else(|| anyhow!("window {id} has no close button"))?;
         perform(&button, "AXPress")
     }
+
+    fn quit(&mut self, app_id: &str) -> Result<()> {
+        let mut child = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", "on run argv", "-e", "tell application id (item 1 of argv) to quit", "-e", "end run"])
+            .arg(app_id)
+            .spawn()?;
+        // Don't block the daemon while the app asks about unsaved changes.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
 }

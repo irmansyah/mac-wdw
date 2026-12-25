@@ -142,7 +142,13 @@ pub enum WmCmd {
         sel: SelectorArgs,
     },
     /// Close window(s)
-    Close(#[command(flatten)] SelectorArgs),
+    Close {
+        /// Quit the app when closing its last window
+        #[arg(long)]
+        quit_if_last_window: bool,
+        #[command(flatten)]
+        sel: SelectorArgs,
+    },
     /// Float window(s) at an explicit frame
     Frame {
         #[arg(allow_negative_numbers = true)]
@@ -195,7 +201,8 @@ impl From<WmCmd> for Command {
             WmCmd::Workspace { name } => Command::Workspace { name },
             WmCmd::MoveToWorkspace { name, sel } => Command::MoveToWorkspace { name, selector: sel.into() },
             WmCmd::Float { mode, sel } => Command::Float { mode, selector: sel.into() },
-            WmCmd::Close(s) => Command::Close { selector: s.into() },
+            WmCmd::Close { quit_if_last_window: false, sel } => Command::Close { selector: sel.into() },
+            WmCmd::Close { quit_if_last_window: true, sel } => Command::CloseOrQuit { selector: sel.into() },
             WmCmd::Frame { x, y, w, h, sel } => Command::Frame { rect: Rect::new(x, y, w, h), selector: sel.into() },
             WmCmd::Split { orientation } => Command::Split { orientation },
             WmCmd::Flip => Command::Flip,

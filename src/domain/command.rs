@@ -93,6 +93,8 @@ pub enum Command {
     MoveToWorkspace { name: String, selector: Selector },
     Float { mode: FloatMode, selector: Selector },
     Close { selector: Selector },
+    /// Like `Close`, but quits the app when these are its last windows.
+    CloseOrQuit { selector: Selector },
     /// Float the selected windows at an explicit frame.
     Frame { rect: Rect, selector: Selector },
     /// Orientation used for the next window inserted next to the focused one.
