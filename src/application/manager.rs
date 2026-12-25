@@ -535,6 +535,15 @@ impl WindowManager {
         if let Some(m) = resolve_monitor(&self.monitors, &MonitorTarget::Direction(dir), self.focused_monitor) {
             self.focus_monitor_id(m);
             self.focus_any_or_clear()?;
+        } else if matches!(dir, Direction::Right) {
+            // No monitor further right: wrap to the leftmost tiled window.
+            let leftmost = rects
+                .iter()
+                .min_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y)))
+                .map(|(id, _)| *id);
+            if let Some(id) = leftmost {
+                self.focus_window(id)?;
+            }
         }
         Ok(())
     }
