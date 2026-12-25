@@ -161,8 +161,22 @@ pub fn neighbor(rects: &[(WindowId, Rect)], from: WindowId, dir: Direction) -> O
                     cur.y - r.bottom(),
                 ),
             };
+            let (rx, ry) = r.center();
+            // Accordion windows cover each other, so compare their offset instead.
+            let shared = overlap(cur.x, cur.right(), r.x, r.right()) * overlap(cur.y, cur.bottom(), r.y, r.bottom());
+            let stacked = shared > 0.5 * (cur.w * cur.h).min(r.w * r.h);
+            let (ahead, dist) = if stacked {
+                let offset = match dir {
+                    Direction::Right => rx - cx,
+                    Direction::Left => cx - rx,
+                    Direction::Down => ry - cy,
+                    Direction::Up => cy - ry,
+                };
+                (offset > EPS, 0.0)
+            } else {
+                (ahead, dist)
+            };
             if ahead && ov > 0.0 {
-                let (rx, ry) = r.center();
                 let center_dist = (rx - cx).hypot(ry - cy);
                 Some((*id, dist.max(0.0), center_dist))
             } else {
@@ -188,5 +202,16 @@ mod tests {
         assert_eq!(neighbor(&rects, 2, Direction::Down), Some(3));
         assert_eq!(neighbor(&rects, 3, Direction::Left), Some(1));
         assert_eq!(neighbor(&rects, 1, Direction::Left), None);
+    }
+
+    #[test]
+    fn neighbor_steps_through_an_accordion() {
+        let rects = vec![
+            (1, Rect::new(0.0, 0.0, 100.0, 270.0)),
+            (2, Rect::new(0.0, 30.0, 100.0, 270.0)),
+        ];
+        assert_eq!(neighbor(&rects, 1, Direction::Down), Some(2));
+        assert_eq!(neighbor(&rects, 2, Direction::Up), Some(1));
+        assert_eq!(neighbor(&rects, 2, Direction::Down), None); // focus_dir wraps to 1
     }
 }
