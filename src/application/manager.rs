@@ -94,6 +94,8 @@ pub struct WindowManager {
     /// Was the primary mouse button down at the previous poll?
     button_was_down: bool,
     /// How often we re-tried a tiled window that seems to refuse its size.
+    /// Focus order, most recent last.
+    history: Vec<WindowId>,
     retries: HashMap<WindowId, u8>,
 }
 
@@ -117,6 +119,7 @@ impl WindowManager {
             focused_monitor,
             current: String::new(),
             focused: None,
+            history: vec![],
             observed_focus: None,
             dirty: false,
             events: vec![],
@@ -141,8 +144,17 @@ impl WindowManager {
             }
             pinned.insert(ws.clone(), t);
         }
+        for o in &config.gaps.overrides {
+            if let Some(spec) = &o.monitor {
+                let t: MonitorTarget = spec.parse().map_err(|e| anyhow!("[[gaps.override]] monitor: {e}"))?;
+                if t.is_relative() {
+                    bail!("[[gaps.override]]: use main, a number or a name, not '{spec}'");
+                }
+            }
+        }
         self.rules = rules;
         self.pinned = pinned;
+        self.backend.set_park_position(config.layout.park_position.map(|[x, y]| (x, y)));
         self.config = config;
 
         let mut names: Vec<String> = self.config.general.workspaces.clone();
@@ -184,7 +196,7 @@ impl WindowManager {
     }
 
     fn area_of(&self, mid: MonitorId) -> Rect {
-        let o = &self.config.gaps.outer;
+        let o = self.gaps_of(mid).1;
         let frame = self.monitors.iter().find(|m| m.id == mid).map(|m| m.frame).unwrap_or_default();
         frame.inset(o.left as f64, o.top as f64, o.right as f64, o.bottom as f64)
     }
@@ -263,13 +275,23 @@ impl WindowManager {
         self.ws_index(&c)
     }
 
-    fn gap(&self) -> f64 {
-        self.config.gaps.inner as f64
+    fn gaps_of(&self, mid: MonitorId) -> (u32, crate::application::config::Outer) {
+        let ws = self.visible.get(&mid).map(String::as_str).unwrap_or_default();
+        self.config.gaps.resolve(ws, |spec| {
+            spec.parse::<MonitorTarget>()
+                .ok()
+                .and_then(|t| resolve_monitor(&self.monitors, &t, self.focused_monitor))
+                == Some(mid)
+        })
+    }
+
+    fn gap(&self, mid: MonitorId) -> f64 {
+        self.gaps_of(mid).0 as f64
     }
 
     fn current_rects(&mut self) -> Vec<(WindowId, Rect)> {
         let area = self.area_of(self.focused_monitor);
-        let (gap, pad) = (self.gap(), self.accordion_pad());
+        let (gap, pad) = (self.gap(self.focused_monitor), self.accordion_pad());
         let idx = self.current_idx();
         self.workspaces[idx].tree.layout_with(area, gap, pad)
     }
@@ -430,6 +452,7 @@ impl WindowManager {
         let Some(w) = self.windows.remove(&id) else { return };
         self.detach(&w.workspace, id);
         self.settled.remove(&id);
+        self.history.retain(|w| *w != id);
         let idx = self.ws_index(&w.workspace);
         if self.workspaces[idx].last_focused == Some(id) {
             self.workspaces[idx].last_focused = None;
@@ -464,6 +487,8 @@ impl WindowManager {
         }
         self.focused = id;
         if let Some(id) = id {
+            self.history.retain(|w| *w != id);
+            self.history.push(id);
             if let Some(w) = self.windows.get(&id) {
                 let ev = Event::new("focus_changed", id.to_string())
                     .with("app", &w.app)
@@ -520,6 +545,26 @@ impl WindowManager {
         self.focused.filter(|id| rects.iter().any(|(i, _)| i == id))
     }
 
+    /// When entering a stack from outside, pick its most recently focused window.
+    fn top_of_stack(&self, rects: &[(WindowId, Rect)], cur: WindowId, target: WindowId) -> WindowId {
+        let rect = |id| rects.iter().find(|(i, _)| *i == id).map(|(_, r)| *r);
+        let (Some(c), Some(t)) = (rect(cur), rect(target)) else { return target };
+        let covers = |a: Rect, b: Rect| {
+            let w = (a.right().min(b.right()) - a.x.max(b.x)).max(0.0);
+            let h = (a.bottom().min(b.bottom()) - a.y.max(b.y)).max(0.0);
+            w * h > 0.5 * (a.w * a.h).min(b.w * b.h)
+        };
+        if covers(c, t) {
+            return target; // already inside this stack: step through it
+        }
+        rects
+            .iter()
+            .filter(|(_, r)| covers(*r, t))
+            .filter_map(|(id, _)| self.history.iter().position(|h| h == id).map(|p| (p, *id)))
+            .max()
+            .map_or(target, |(_, id)| id)
+    }
+
     fn focus_dir(&mut self, dir: Direction) -> Result<()> {
         let rects = self.current_rects();
         let Some(cur) = self.focused_tiled(&rects) else {
@@ -535,6 +580,7 @@ impl WindowManager {
             return Ok(());
         };
         if let Some(t) = neighbor(&rects, cur, dir) {
+            let t = self.top_of_stack(&rects, cur, t);
             return self.focus_window(t);
         }
 
@@ -565,7 +611,10 @@ impl WindowManager {
             .min_by(|a, b| key(&a.1).total_cmp(&key(&b.1)))
             .map(|(id, _)| *id);
         match target {
-            Some(id) if id != cur => self.focus_window(id),
+            Some(id) if id != cur => {
+                let id = self.top_of_stack(&rects, cur, id);
+                self.focus_window(id)
+            }
             _ => Ok(()),
         }
     }
@@ -712,7 +761,7 @@ impl WindowManager {
             Place(WindowId, Rect),
             Hide(WindowId),
         }
-        let (gap, pad) = (self.gap(), self.accordion_pad());
+        let (gap, pad) = (self.gap(self.focused_monitor), self.accordion_pad());
         // A tiled window being moved by hand follows the cursor, not the layout.
         let held = self.drag.as_ref().filter(|d| d.tiled && d.action == DragAction::Move).map(|d| d.id);
         let mut acts = vec![];
@@ -740,6 +789,7 @@ impl WindowManager {
                 }
             }
         }
+        acts.sort_by_key(|a| matches!(a, Act::Hide(_)));
         for act in acts {
             match act {
                 Act::Place(id, r) => {
@@ -941,7 +991,7 @@ impl WindowManager {
 
     /// Where every tiled window of every visible workspace belongs right now.
     fn tiled_targets(&self) -> Vec<(WindowId, Rect)> {
-        let (gap, pad) = (self.gap(), self.accordion_pad());
+        let (gap, pad) = (self.gap(self.focused_monitor), self.accordion_pad());
         let mut out = vec![];
         for ws in &self.workspaces {
             if let Some(mid) = self.monitor_of_ws(&ws.name) {
@@ -1023,7 +1073,7 @@ impl WindowManager {
     fn border_drag(&mut self, id: WindowId, target: Rect, frame: Rect, pointer: Option<Pointer>) {
         let ws = self.windows[&id].workspace.clone();
         let Some(mid) = self.monitor_of_ws(&ws) else { return };
-        let (area, gap, pad) = (self.area_of(mid), self.gap(), self.accordion_pad());
+        let (area, gap, pad) = (self.area_of(mid), self.gap(self.focused_monitor), self.accordion_pad());
         let idx = self.ws_index(&ws);
         let tree = &mut self.workspaces[idx].tree;
         let mut changed = false;
@@ -1121,12 +1171,19 @@ impl WindowManager {
     /// The window under a point; floating windows win over tiled ones.
     fn window_at(&self, x: f64, y: f64, exclude: Option<WindowId>, tiled_only: bool) -> Option<WindowId> {
         let area = |w: &Window| w.frame.w * w.frame.h;
+        // Higher = focused more recently, i.e. on top of an accordion.
+        let rank = |w: &Window| self.history.iter().position(|h| *h == w.id);
         self.windows
             .values()
             .filter(|w| !w.hidden && Some(w.id) != exclude && (!tiled_only || !w.floating))
             .filter(|w| self.monitor_of_ws(&w.workspace).is_some())
             .filter(|w| x >= w.frame.x && x < w.frame.right() && y >= w.frame.y && y < w.frame.bottom())
-            .min_by(|a, b| (!a.floating).cmp(&!b.floating).then(area(a).total_cmp(&area(b))))
+            .min_by(|a, b| {
+                (!a.floating)
+                    .cmp(&!b.floating)
+                    .then_with(|| rank(b).cmp(&rank(a)))
+                    .then(area(a).total_cmp(&area(b)))
+            })
             .map(|w| w.id)
     }
 
@@ -1195,7 +1252,7 @@ impl WindowManager {
                 let (ddx, ddy) = (x - d.last.0, y - d.last.1);
                 let ws = self.windows[&d.id].workspace.clone();
                 if let Some(mid) = self.monitor_of_ws(&ws) {
-                    let (area, gap, pad) = (self.area_of(mid), self.gap(), self.accordion_pad());
+                    let (area, gap, pad) = (self.area_of(mid), self.gap(self.focused_monitor), self.accordion_pad());
                     let idx = self.ws_index(&ws);
                     let tree = &mut self.workspaces[idx].tree;
                     let hx = if d.left { -ddx } else { ddx };
@@ -2391,6 +2448,26 @@ mod tests {
         assert!(near(b.frame(1), 0.0, 0.0, 500.0, 600.0), "{:?}", b.frame(1));
         assert!(near(b.frame(2), 500.0, 0.0, 500.0, 300.0), "{:?}", b.frame(2));
         assert!(near(b.frame(3), 500.0, 300.0, 500.0, 300.0), "{:?}", b.frame(3));
+    }
+
+    #[test]
+    fn accordion_remembers_its_top_window() {
+        let (mut m, b) = setup(Config::default());
+        stacked(&mut m, &b); // 1 on the left, 2 and 3 on the right, 3 focused
+        m.execute(Command::Layout { layout: "accordion-vertical".parse().unwrap() }).unwrap();
+        m.execute(Command::Focus { direction: Direction::Left }).unwrap();
+        assert_eq!(b.0.borrow().focused, Some(1));
+        m.execute(Command::Focus { direction: Direction::Right }).unwrap();
+        assert_eq!(b.0.borrow().focused, Some(3));
+    }
+
+    #[test]
+    fn mouse_grabs_the_top_of_an_accordion() {
+        let (mut m, b) = setup(Config::default());
+        stacked(&mut m, &b); // 2 and 3 in the right column, 3 focused
+        m.execute(Command::Layout { layout: "accordion-vertical".parse().unwrap() }).unwrap();
+        m.mouse(mouse(MousePhase::Press, DragAction::Move, 750.0, 300.0)).unwrap();
+        assert_eq!(b.0.borrow().focused, Some(3));
     }
 
     #[test]

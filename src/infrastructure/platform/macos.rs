@@ -186,6 +186,7 @@ pub struct MacBackend {
     handles: HashMap<WindowId, Handle>,
     bundle_ids: HashMap<i32, String>,
     self_pid: i32,
+    park: Option<(f64, f64)>,
 }
 
 impl MacBackend {
@@ -202,6 +203,7 @@ impl MacBackend {
             handles: HashMap::new(),
             bundle_ids: HashMap::new(),
             self_pid: std::process::id() as i32,
+            park: None,
         })
     }
 
@@ -246,16 +248,6 @@ impl MacBackend {
 
     fn handle(&self, id: WindowId) -> Result<&Handle> {
         self.handles.get(&id).ok_or_else(|| anyhow!("unknown window {id}"))
-    }
-
-    fn offscreen_point() -> (f64, f64) {
-        let (mut right, mut bottom) = (0.0f64, 0.0f64);
-        for id in CGDisplay::active_displays().unwrap_or_default() {
-            let b = CGDisplay::new(id).bounds();
-            right = right.max(b.origin.x + b.size.width);
-            bottom = bottom.max(b.origin.y + b.size.height);
-        }
-        (right - 1.0, bottom - 1.0)
     }
 }
 
@@ -347,23 +339,25 @@ impl WindowBackend for MacBackend {
             (h.pid, h.element.clone())
         };
         let app = self.app_element(pid);
-
-        // Firefox-based apps can mishandle AX moves/resizes while this is on.
         let enhanced = get_bool(&app, "AXEnhancedUserInterface") == Some(true);
         if enhanced {
             let _ = set_attr(&app, "AXEnhancedUserInterface", CFBoolean::false_value().as_CFTypeRef());
         }
 
-        // Size → position → size: macOS can limit the height based on where
-        // the window currently is, so resize again after moving it.
-        let _ = set_size(&el, f.w, f.h);
-        let moved = set_position(&el, f.x, f.y);
-        let sized = set_size(&el, f.w, f.h);
+        let same_size = get_size(&el, "AXSize")
+            .is_some_and(|s| (s.width - f.w).abs() <= 1.5 && (s.height - f.h).abs() <= 1.5);
+        let result = if same_size {
+            set_position(&el, f.x, f.y) // move only
+        } else {
+            let _ = set_size(&el, f.w, f.h);
+            let moved = set_position(&el, f.x, f.y);
+            moved.and(set_size(&el, f.w, f.h))
+        };
 
         if enhanced {
             let _ = set_attr(&app, "AXEnhancedUserInterface", CFBoolean::true_value().as_CFTypeRef());
         }
-        moved.and(sized)
+        result
     }
 
     fn move_to(&mut self, id: WindowId, x: f64, y: f64) -> Result<()> {
@@ -377,8 +371,16 @@ impl WindowBackend for MacBackend {
     }
 
     fn hide(&mut self, id: WindowId) -> Result<()> {
-        let (x, y) = Self::offscreen_point();
-        set_position(&self.handle(id)?.element, x, y)
+        let (x, y) = self.park.unwrap_or_else(|| {
+            let b = CGDisplay::main().bounds();
+            (b.origin.x + b.size.width - 1.0, b.origin.y + b.size.height - 1.0)
+        });
+        let size = get_size(&self.handle(id)?.element, "AXSize").ok_or_else(|| anyhow!("window {id} has no size"))?;
+        self.set_frame(id, Rect::new(x, y, size.width, size.height)) // same size: move only
+    }
+
+    fn set_park_position(&mut self, point: Option<(f64, f64)>) {
+        self.park = point;
     }
 
     fn focus(&mut self, id: WindowId) -> Result<()> {

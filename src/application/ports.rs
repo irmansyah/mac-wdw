@@ -21,6 +21,8 @@ pub trait WindowBackend {
     fn frame(&mut self, id: WindowId) -> Option<Rect>;
     /// Park a window out of sight (workspace switching).
     fn hide(&mut self, id: WindowId) -> Result<()>;
+    /// Where hidden windows are parked (None = backend default).
+    fn set_park_position(&mut self, _point: Option<(f64, f64)>) {}
     fn focus(&mut self, id: WindowId) -> Result<()>;
     fn close(&mut self, id: WindowId) -> Result<()>;
     /// Asks an application to quit, as Cmd-Q would.

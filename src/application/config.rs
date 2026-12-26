@@ -68,11 +68,13 @@ pub struct Layout {
     pub lock_tiled: bool,
     /// Visible strip (px) of each window in an accordion container.
     pub accordion_padding: u32,
+    /// Where hidden windows are parked, as `[x, y]` in screen coordinates.
+    pub park_position: Option<[f64; 2]>,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { lock_tiled: true, accordion_padding: 30 }
+        Self { lock_tiled: true, accordion_padding: 30, park_position: None }
     }
 }
 
@@ -122,11 +124,45 @@ pub struct Monitors {
 pub struct Gaps {
     pub inner: u32,
     pub outer: Outer,
+    /// `[[gaps.override]]` blocks, applied in order (later wins).
+    #[serde(rename = "override")]
+    pub overrides: Vec<GapOverride>,
 }
 
 impl Default for Gaps {
     fn default() -> Self {
-        Self { inner: 8, outer: Outer::default() }
+        Self { inner: 8, outer: Outer::default(), overrides: vec![] }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GapOverride {
+    /// `main`, a 1-based position (left → right) or a display name regex.
+    pub monitor: Option<String>,
+    pub workspace: Option<String>,
+    pub inner: Option<u32>,
+    pub left: Option<u32>,
+    pub right: Option<u32>,
+    pub top: Option<u32>,
+    pub bottom: Option<u32>,
+}
+
+impl Gaps {
+    /// Inner and outer gaps for workspace `ws` on the monitor `is_monitor` accepts.
+    pub fn resolve(&self, ws: &str, is_monitor: impl Fn(&str) -> bool) -> (u32, Outer) {
+        let (mut inner, mut outer) = (self.inner, self.outer.clone());
+        for o in &self.overrides {
+            if o.workspace.as_deref().is_some_and(|w| w != ws) || o.monitor.as_deref().is_some_and(|m| !is_monitor(m)) {
+                continue;
+            }
+            inner = o.inner.unwrap_or(inner);
+            outer.left = o.left.unwrap_or(outer.left);
+            outer.right = o.right.unwrap_or(outer.right);
+            outer.top = o.top.unwrap_or(outer.top);
+            outer.bottom = o.bottom.unwrap_or(outer.bottom);
+        }
+        (inner, outer)
     }
 }
 
