@@ -1,0 +1,223 @@
+//! Where a dragged tiled window lands. Pure: the drop (and later its preview)
+//! goes through [`plan_drop`] and [`apply`], so the two cannot disagree.
+
+use super::geometry::{Direction, Orientation, Rect};
+use super::monitor::MonitorId;
+use super::window::WindowId;
+use super::workspace::Workspace;
+
+/// Share of the target, from each side, that splits it.
+const EDGE: f64 = 0.20;
+/// Width and height of the central zone, as a share of the target.
+const CENTER: f64 = 0.30;
+/// A split may not shrink a window below this (width, height).
+pub const MIN_TILE: (f64, f64) = (300.0, 200.0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Zone {
+    Edge(Direction),
+    Center,
+    Rest,
+}
+
+/// The zone of `frame` that the point is in. In a corner the nearer edge wins.
+pub fn zone_at(frame: Rect, x: f64, y: f64) -> Zone {
+    let (fx, fy) = ((x - frame.x) / frame.w.max(1.0), (y - frame.y) / frame.h.max(1.0));
+    let (dist, side) = [(fx, Direction::Left), (1.0 - fx, Direction::Right), (fy, Direction::Up), (1.0 - fy, Direction::Down)]
+        .into_iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .expect("four edges");
+    if dist < EDGE {
+        Zone::Edge(side)
+    } else if (fx - 0.5).abs() <= CENTER / 2.0 && (fy - 0.5).abs() <= CENTER / 2.0 {
+        Zone::Center
+    } else {
+        Zone::Rest
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DropAction {
+    Swap { target: WindowId },
+    Split { target: WindowId, side: Direction },
+    /// Join the (empty) workspace of another monitor.
+    MoveTo { workspace: String },
+    /// Back to where it was.
+    Return,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropPlan {
+    pub action: DropAction,
+    /// Monitor the window ends up on.
+    pub monitor: MonitorId,
+    /// Frame the window ends up with.
+    pub rect: Rect,
+    pub label: String,
+}
+
+/// The window being dragged.
+pub struct Dragged {
+    pub id: WindowId,
+    pub app: String,
+    pub app_id: String,
+    pub title: String,
+}
+
+/// One monitor and the workspace it shows.
+pub struct Screen<'a> {
+    pub monitor: MonitorId,
+    pub frame: Rect,
+    /// The frame minus the outer gaps.
+    pub area: Rect,
+    pub gap: f64,
+    pub workspace: &'a Workspace,
+}
+
+pub struct Scene<'a> {
+    pub screens: Vec<Screen<'a>>,
+    /// Visible tiled windows as they are now, topmost first.
+    pub tiles: Vec<(WindowId, Rect)>,
+    pub accordion_pad: f64,
+    pub min_tile: (f64, f64),
+}
+
+impl Scene<'_> {
+    fn layout(&self, screen: &Screen, workspace: &Workspace) -> Vec<(WindowId, Rect)> {
+        workspace.tree.layout_with(screen.area, screen.gap, self.accordion_pad)
+    }
+
+    /// Every tiled window's frame as the layout has it now.
+    fn current(&self) -> Vec<(WindowId, Rect)> {
+        self.screens.iter().flat_map(|s| self.layout(s, s.workspace)).collect()
+    }
+
+    /// The monitor and frame `id` would get after `action`.
+    fn outcome(&self, dragged: &Dragged, action: &DropAction) -> Option<(MonitorId, Rect, Vec<(WindowId, Rect)>)> {
+        let mut spaces: Vec<Workspace> = self.screens.iter().map(|s| s.workspace.clone()).collect();
+        apply(&mut spaces, dragged, action);
+        let i = spaces.iter().position(|w| w.tree.contains(dragged.id))?;
+        let after = self.layout(&self.screens[i], &spaces[i]);
+        let rect = after.iter().find(|(id, _)| *id == dragged.id)?.1;
+        Some((self.screens[i].monitor, rect, after))
+    }
+
+    /// Would any window shrink below the minimum?
+    fn too_small(&self, after: &[(WindowId, Rect)]) -> bool {
+        let before = self.current();
+        let (min_w, min_h) = self.min_tile;
+        after.iter().any(|(id, new)| {
+            before.iter().find(|(i, _)| i == id).is_some_and(|(_, old)| {
+                (new.w < min_w && new.w < old.w - 0.5) || (new.h < min_h && new.h < old.h - 0.5)
+            })
+        })
+    }
+}
+
+/// Decides what releasing `dragged` at `(x, y)` does. `None` if it is not a
+/// tiled window on a visible workspace.
+pub fn plan_drop(scene: &Scene, dragged: &Dragged, x: f64, y: f64) -> Option<DropPlan> {
+    let home = scene.screens.iter().find(|s| s.workspace.tree.contains(dragged.id))?;
+    let under = scene.screens.iter().find(|s| {
+        x >= s.frame.x && x < s.frame.right() && y >= s.frame.y && y < s.frame.bottom()
+    });
+    let tile = scene.tiles.iter().find(|(id, r)| {
+        *id != dragged.id && x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+    });
+
+    let mut action = match (tile, under) {
+        (Some(&(target, frame)), _) => match zone_at(frame, x, y) {
+            Zone::Edge(side) => DropAction::Split { target, side },
+            Zone::Center | Zone::Rest => DropAction::Swap { target },
+        },
+        (None, Some(s)) if s.monitor != home.monitor && s.workspace.tree.windows().is_empty() => {
+            DropAction::MoveTo { workspace: s.workspace.name.clone() }
+        }
+        _ => DropAction::Return,
+    };
+
+    let (mut monitor, mut rect, after) = scene.outcome(dragged, &action)?;
+    let mut note = "";
+    if let DropAction::Split { target, .. } = action {
+        if scene.too_small(&after) {
+            action = DropAction::Swap { target };
+            (monitor, rect, _) = scene.outcome(dragged, &action)?;
+            note = " (too small to split)";
+        }
+    }
+    let what = match &action {
+        DropAction::Swap { .. } => "Swap",
+        DropAction::Split { side: Direction::Left, .. } => "Split left",
+        DropAction::Split { side: Direction::Right, .. } => "Split right",
+        DropAction::Split { side: Direction::Up, .. } => "Split above",
+        DropAction::Split { side: Direction::Down, .. } => "Split below",
+        DropAction::MoveTo { .. } => "Move here",
+        DropAction::Return => "Return",
+    };
+    Some(DropPlan { action, monitor, rect, label: format!("{what}{note}") })
+}
+
+/// Performs `action` on the workspace trees.
+pub fn apply(spaces: &mut [Workspace], dragged: &Dragged, action: &DropAction) {
+    let id = dragged.id;
+    let find = |spaces: &[Workspace], id| spaces.iter().position(|w| w.tree.contains(id));
+    let Some(from) = find(spaces, id) else { return };
+    match action {
+        DropAction::Return => {}
+        DropAction::Swap { target } => {
+            let target = *target;
+            let Some(to) = find(spaces, target) else { return };
+            let (mine, theirs) = (spaces[from].slot_of.remove(&id), spaces[to].slot_of.remove(&target));
+            if from == to {
+                spaces[from].tree.swap(id, target);
+            } else {
+                spaces[from].tree.replace(id, target);
+                spaces[to].tree.replace(target, id);
+            }
+            if let Some(slot) = mine {
+                spaces[from].slot_of.insert(target, slot);
+            }
+            if let Some(slot) = theirs {
+                spaces[to].slot_of.insert(id, slot);
+            }
+        }
+        DropAction::Split { target, side } => {
+            let target = *target;
+            let Some(to) = find(spaces, target).filter(|_| target != id) else { return };
+            let (orientation, before) = match side {
+                Direction::Left => (Orientation::Horizontal, true),
+                Direction::Right => (Orientation::Horizontal, false),
+                Direction::Up => (Orientation::Vertical, true),
+                Direction::Down => (Orientation::Vertical, false),
+            };
+            spaces[from].detach(id);
+            spaces[to].tree.insert_beside(id, target, orientation, before);
+        }
+        DropAction::MoveTo { workspace } => {
+            let Some(to) = spaces.iter().position(|w| &w.name == workspace) else { return };
+            spaces[from].detach(id);
+            spaces[to].adopt(id, &dragged.app, &dragged.app_id, &dragged.title);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zones() {
+        let f = Rect::new(100.0, 100.0, 1000.0, 1000.0);
+        let z = |fx: f64, fy: f64| zone_at(f, 100.0 + fx * 1000.0, 100.0 + fy * 1000.0);
+        assert_eq!(z(0.10, 0.50), Zone::Edge(Direction::Left));
+        assert_eq!(z(0.90, 0.50), Zone::Edge(Direction::Right));
+        assert_eq!(z(0.50, 0.10), Zone::Edge(Direction::Up));
+        assert_eq!(z(0.50, 0.90), Zone::Edge(Direction::Down));
+        assert_eq!(z(0.50, 0.50), Zone::Center);
+        assert_eq!(z(0.36, 0.64), Zone::Center);
+        assert_eq!(z(0.28, 0.50), Zone::Rest);
+        assert_eq!(z(0.50, 0.72), Zone::Rest);
+        assert_eq!(z(0.05, 0.15), Zone::Edge(Direction::Left), "corner: nearer edge");
+        assert_eq!(z(0.15, 0.05), Zone::Edge(Direction::Up));
+    }
+}

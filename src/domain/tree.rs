@@ -138,6 +138,33 @@ impl Container {
         false
     }
 
+    /// Like `insert_beside`, but an accordion counts as one unit: `new` goes
+    /// beside the whole stack that holds `target`, never into it.
+    fn split_around(&mut self, target: WindowId, new: WindowId, want: Orientation, before: bool) -> bool {
+        let Some(i) = self.children.iter().position(|c| c.contains(target)) else { return false };
+        if let Node::Container(c) = &mut self.children[i] {
+            if !c.accordion {
+                return c.split_around(target, new, want, before);
+            }
+        }
+        if self.children.len() == 1 {
+            self.orientation = want;
+        }
+        if self.orientation == want {
+            self.insert_at(if before { i } else { i + 1 }, Node::Window(new));
+        } else {
+            let unit = std::mem::replace(&mut self.children[i], Node::Window(new));
+            let mut c = Container::new(want);
+            c.children = vec![unit, Node::Window(new)];
+            if before {
+                c.children.reverse();
+            }
+            c.weights = vec![0.5, 0.5];
+            self.children[i] = Node::Container(c);
+        }
+        true
+    }
+
     fn remove(&mut self, id: WindowId) -> bool {
         if let Some(i) = self
             .children
@@ -480,10 +507,24 @@ impl TilingTree {
         self.root.insert_at(end, Node::Window(new));
     }
 
-    /// i3-style drop: places `new` beside `target` in the given orientation
-    /// (before/after it). Returns false if `target` is not in this tree.
+    /// i3-style drop: places `new` beside `target` (or beside the accordion
+    /// holding it) in the given orientation, before or after it. Returns false
+    /// if `target` is not in this tree.
     pub fn insert_beside(&mut self, new: WindowId, target: WindowId, orientation: Orientation, before: bool) -> bool {
-        self.root.insert_beside(target, new, Some(orientation), before)
+        if !self.root.contains(target) {
+            return false;
+        }
+        if !self.root.accordion {
+            return self.root.split_around(target, new, orientation, before);
+        }
+        // The whole tree is one stack: put a split above it.
+        let stack = std::mem::replace(&mut self.root, Container::new(orientation));
+        self.root.children = vec![Node::Container(stack), Node::Window(new)];
+        if before {
+            self.root.children.reverse();
+        }
+        self.root.weights = vec![0.5, 0.5];
+        true
     }
 
     pub fn remove(&mut self, id: WindowId) -> bool {
@@ -692,6 +733,23 @@ mod tests {
         assert_eq!(rect_of(&l, 1).h, 300.0);
         assert_eq!(rect_of(&l, 4).y, 300.0);
         assert!(!t.insert_beside(9, 77, Orientation::Horizontal, false));
+    }
+
+    #[test]
+    fn insert_beside_splits_around_an_accordion() {
+        for windows in [1, 2] {
+            let mut t = TilingTree::new();
+            for id in 1..=windows {
+                t.insert(id, if id == 1 { None } else { Some(id - 1) }, None);
+            }
+            assert!(t.set_parent_layout(1, lay(Orientation::Vertical, true)));
+            assert!(t.insert_beside(9, 1, Orientation::Vertical, true));
+            let l = t.layout_with(AREA, 0.0, 0.0);
+            assert_eq!(rect_of(&l, 9), Rect::new(0.0, 0.0, 1000.0, 300.0));
+            for id in 1..=windows {
+                assert_eq!(rect_of(&l, id), Rect::new(0.0, 300.0, 1000.0, 300.0), "stack of {windows}");
+            }
+        }
     }
 
     #[test]
