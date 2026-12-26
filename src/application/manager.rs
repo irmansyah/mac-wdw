@@ -602,8 +602,13 @@ impl WindowManager {
             Direction::Down => r.y,
             Direction::Up => -r.bottom(),
         };
-        let target = rects
-            .iter()
+        // Wrapping upwards starts from the end of a stack.
+        let mut order: Vec<_> = rects.iter().collect();
+        if matches!(dir, Direction::Up) {
+            order.reverse();
+        }
+        let target = order
+            .into_iter()
             .filter(|(_, r)| match dir {
                 Direction::Left | Direction::Right => r.y < c.bottom() && c.y < r.bottom(),
                 Direction::Up | Direction::Down => r.x < c.right() && c.x < r.right(),

@@ -172,18 +172,28 @@ pub fn neighbor(rects: &[(WindowId, Rect)], from: WindowId, dir: Direction) -> O
                     Direction::Down => ry - cy,
                     Direction::Up => cy - ry,
                 };
-                (offset > EPS, 0.0)
+                // Same frame (padding 0): fall back to list order.
+                let pos = |w: WindowId| rects.iter().position(|(i, _)| *i == w);
+                let later = pos(*id) > pos(from);
+                let tied = offset.abs() <= EPS
+                    && match dir {
+                        Direction::Down => later,
+                        Direction::Up => !later,
+                        _ => false,
+                    };
+                (offset > EPS || tied, 0.0)
             } else {
                 (ahead, dist)
             };
             if ahead && ov > 0.0 {
                 let center_dist = (rx - cx).hypot(ry - cy);
-                Some((*id, dist.max(0.0), center_dist))
+                let pos = |w: WindowId| rects.iter().position(|(i, _)| *i == w).unwrap_or(0);
+                Some((*id, dist.max(0.0), center_dist, pos(*id).abs_diff(pos(from))))
             } else {
                 None
             }
         })
-        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)))
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(a.2.total_cmp(&b.2)).then(a.3.cmp(&b.3)))
         .map(|t| t.0)
 }
 
