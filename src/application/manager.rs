@@ -176,6 +176,18 @@ impl WindowManager {
         self.events.push(ev);
     }
 
+    /// Before exiting: bring every managed window to the centre of the main monitor.
+    pub fn release_all(&mut self) {
+        let main = self.monitors.iter().find(|m| m.main).map_or(self.focused_monitor, |m| m.id);
+        let area = self.area_of(main);
+        let windows: Vec<(WindowId, Rect)> = self.windows.values().map(|w| (w.id, w.frame)).collect();
+        for (id, f) in windows {
+            let (w, h) = (f.w.min(area.w), f.h.min(area.h));
+            let centred = Rect::new(area.x + (area.w - w) / 2.0, area.y + (area.h - h) / 2.0, w, h);
+            self.set_frame_checked(id, centred);
+        }
+    }
+
     // ------------------------------------------------------------- monitors
 
     fn refresh_current(&mut self) {
@@ -2473,6 +2485,19 @@ mod tests {
         m.execute(Command::Layout { layout: "accordion-vertical".parse().unwrap() }).unwrap();
         m.mouse(mouse(MousePhase::Press, DragAction::Move, 750.0, 300.0)).unwrap();
         assert_eq!(b.0.borrow().focused, Some(3));
+    }
+
+    #[test]
+    fn release_all_centres_hidden_windows_too() {
+        let (mut m, b) = setup(Config::default());
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        m.execute(Command::MoveToWorkspace { name: "2".into(), selector: sel(&[2]) }).unwrap();
+        m.release_all();
+        for id in [1, 2] {
+            assert_eq!(b.frame(id).center(), (500.0, 300.0), "window {id}");
+        }
     }
 
     #[test]

@@ -74,6 +74,12 @@ pub fn run(config_path: PathBuf) -> Result<()> {
     d.start_listeners(&config);
     d.ensure_mouse();
 
+    // launchctl stops the daemon with SIGTERM, Ctrl+C sends SIGINT.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT, signal_hook::consts::SIGHUP] {
+        signal_hook::flag::register(signal, stop.clone())?;
+    }
+
     log::info!("mac-wdw daemon ready on {}", socket.display());
     d.tick();
     for line in &config.general.startup {
@@ -83,6 +89,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
 
     while d.running {
         match rx.recv() {
+            Ok(Inbound::Tick) if stop.load(Ordering::SeqCst) => d.running = false,
             Ok(Inbound::Tick) => d.tick(),
             Ok(Inbound::Event(ev)) => {
                 d.queue.push_back(ev);
@@ -107,6 +114,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
             Err(_) => break,
         }
     }
+    d.manager.release_all();
     let _ = std::fs::remove_file(&socket);
     log::info!("mac-wdw daemon stopped");
     Ok(())
