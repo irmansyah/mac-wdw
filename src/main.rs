@@ -11,7 +11,7 @@ mod interface;
 use anyhow::Result;
 use clap::Parser;
 
-use infrastructure::{config_loader, ipc};
+use infrastructure::{config_loader, ipc, platform};
 use interface::cli::{Cli, Cmd};
 
 fn main() {
@@ -28,7 +28,7 @@ fn run() -> Result<()> {
     match cli.command {
         Cmd::Daemon => {
             env_logger::Builder::from_env(env_logger::Env::new().filter_or("MAC_WDW_LOG", "info")).init();
-            interface::daemon::run(path)
+            platform::run_app(move || interface::daemon::run(path))
         }
         Cmd::ConfigInit { force } => {
             for p in config_loader::init(&path, force)? {

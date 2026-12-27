@@ -15,6 +15,7 @@ use super::layout_spec::{CompiledTree, FrameSpec, TreeSpec};
 use super::ports::WindowBackend;
 use super::protocol::Event;
 use crate::domain::command::{Command, Dimension, FloatMode, Selector};
+use crate::domain::drop::{apply, plan_drop, DropAction, DropPlan, Dragged, Preview, Scene, Screen, MIN_TILE};
 use crate::domain::geometry::{neighbor, Direction, Orientation, Rect};
 use crate::domain::mouse::{DragAction, MouseEvent, MousePhase, Pointer};
 use crate::domain::tree::{Side, SlotId, TilingTree};
@@ -91,6 +92,10 @@ pub struct WindowManager {
     /// tell "user dragged it" from "app refuses that size" and not fight the latter.
     settled: HashMap<WindowId, (Rect, Rect)>,
     drag: Option<Drag>,
+    /// Tiled window being moved by its title bar (no modifier).
+    held: Option<WindowId>,
+    /// What the overlay currently shows.
+    preview: Option<Preview>,
     /// Was the primary mouse button down at the previous poll?
     button_was_down: bool,
     /// How often we re-tried a tiled window that seems to refuse its size.
@@ -126,6 +131,8 @@ impl WindowManager {
             tree: CompiledTree::default(),
             settled: HashMap::new(),
             drag: None,
+            held: None,
+            preview: None,
             button_was_down: false,
             retries: HashMap::new(),
         };
@@ -135,6 +142,7 @@ impl WindowManager {
 
     /// Applies a (new) configuration without losing window state.
     pub fn reconfigure(&mut self, config: Config) -> Result<()> {
+        self.cancel_drag();
         let rules = config.rules.iter().map(CompiledRule::compile).collect::<Result<Vec<_>>>()?;
         let mut pinned = HashMap::new();
         for (ws, spec) in &config.monitors.assign {
@@ -178,6 +186,7 @@ impl WindowManager {
 
     /// Before exiting: bring every managed window to the centre of the main monitor.
     pub fn release_all(&mut self) {
+        self.cancel_drag();
         let main = self.monitors.iter().find(|m| m.main).map_or(self.focused_monitor, |m| m.id);
         let area = self.area_of(main);
         let windows: Vec<(WindowId, Rect)> = self.windows.values().map(|w| (w.id, w.frame)).collect();
@@ -256,6 +265,7 @@ impl WindowManager {
             return;
         }
         self.monitors = mons;
+        self.cancel_drag();
         self.assign_monitors();
         self.dirty = true;
         let n = self.monitors.len().to_string();
@@ -343,6 +353,7 @@ impl WindowManager {
         }
 
         self.reassign_dragged()?;
+        self.track_drag()?;
         self.enforce_tiling();
 
         if let Some(f) = self.backend.focused_window() {
@@ -474,6 +485,11 @@ impl WindowManager {
         }
         if self.drag.as_ref().is_some_and(|d| d.id == id) {
             self.drag = None;
+            self.set_preview(None);
+        }
+        if self.held == Some(id) {
+            self.held = None;
+            self.set_preview(None);
         }
         self.dirty = true;
         self.emit(Event::new("window_destroyed", id.to_string()).with("app", &w.app).with("workspace", &w.workspace));
@@ -915,55 +931,7 @@ impl WindowManager {
     /// Removes a tiled window from its workspace tree, leaving its slot behind.
     fn detach(&mut self, ws_name: &str, id: WindowId) {
         let idx = self.ws_index(ws_name);
-        let ws = &mut self.workspaces[idx];
-        match ws.slot_of.remove(&id) {
-            Some(slot) => {
-                ws.tree.vacate(id, slot);
-            }
-            None => {
-                ws.tree.remove(id);
-            }
-        }
-    }
-
-    /// Exchanges two tiled windows' positions (possibly across workspaces).
-    fn swap_windows(&mut self, a: WindowId, b: WindowId) {
-        let (Some(wa), Some(wb)) = (
-            self.windows.get(&a).map(|w| w.workspace.clone()),
-            self.windows.get(&b).map(|w| w.workspace.clone()),
-        ) else {
-            return;
-        };
-        let (ia, ib) = (self.ws_index(&wa), self.ws_index(&wb));
-        if ia == ib {
-            self.workspaces[ia].tree.swap(a, b);
-            let ws = &mut self.workspaces[ia];
-            let (sa, sb) = (ws.slot_of.remove(&a), ws.slot_of.remove(&b));
-            if let Some(s) = sa {
-                ws.slot_of.insert(b, s);
-            }
-            if let Some(s) = sb {
-                ws.slot_of.insert(a, s);
-            }
-        } else {
-            self.workspaces[ia].tree.replace(a, b);
-            self.workspaces[ib].tree.replace(b, a);
-            let sa = self.workspaces[ia].slot_of.remove(&a);
-            let sb = self.workspaces[ib].slot_of.remove(&b);
-            if let Some(s) = sa {
-                self.workspaces[ia].slot_of.insert(b, s);
-            }
-            if let Some(s) = sb {
-                self.workspaces[ib].slot_of.insert(a, s);
-            }
-            if let Some(w) = self.windows.get_mut(&a) {
-                w.workspace = wb;
-            }
-            if let Some(w) = self.windows.get_mut(&b) {
-                w.workspace = wa;
-            }
-        }
-        self.dirty = true;
+        self.workspaces[idx].detach(id);
     }
 
     /// The predefined floating frame for a window (falling back to the
@@ -1123,64 +1091,158 @@ impl WindowManager {
         }
     }
 
-    /// Re-attaches a dropped tiled window, i3 style, based on where the pointer is:
-    /// * over the middle of another window  → swap places
-    /// * over a window's left/right/top/bottom edge → insert beside it (new split)
-    /// * over another monitor with no window there → join that monitor's workspace
-    /// * anywhere else → back to its own place
+    fn dragged(&self, id: WindowId) -> Option<Dragged> {
+        let w = self.windows.get(&id)?;
+        Some(Dragged { id, app: w.app.clone(), app_id: w.app_id.clone(), title: w.title.clone() })
+    }
+
+    /// What releasing the tiled window `id` at `(x, y)` would do.
+    pub fn plan_drop(&self, id: WindowId, x: f64, y: f64) -> Option<DropPlan> {
+        let screens = self
+            .visible
+            .iter()
+            .filter_map(|(&monitor, name)| {
+                Some(Screen {
+                    monitor,
+                    frame: self.monitors.iter().find(|m| m.id == monitor)?.frame,
+                    area: self.area_of(monitor),
+                    gap: self.gap(monitor),
+                    workspace: self.workspaces.iter().find(|w| &w.name == name)?,
+                })
+            })
+            .collect();
+        let mut tiles: Vec<&Window> = self
+            .windows
+            .values()
+            .filter(|w| !w.hidden && !w.floating && self.monitor_of_ws(&w.workspace).is_some())
+            .collect();
+        // Most recently focused first: that one is on top of an accordion.
+        let rank = |w: &Window| self.history.iter().position(|h| *h == w.id);
+        tiles.sort_by(|a, b| rank(b).cmp(&rank(a)).then((a.frame.w * a.frame.h).total_cmp(&(b.frame.w * b.frame.h))));
+        let scene = Scene {
+            screens,
+            tiles: tiles.iter().map(|w| (w.id, w.frame)).collect(),
+            accordion_pad: self.accordion_pad(),
+            min_tile: MIN_TILE,
+        };
+        plan_drop(&scene, &self.dragged(id)?, x, y)
+    }
+
+    /// Re-attaches a dropped tiled window as [`plan_drop`] decided.
     fn drop_tiled(&mut self, id: WindowId, x: f64, y: f64) -> Result<()> {
-        let target_monitor = monitor_at(&self.monitors, x, y).map(|m| m.id);
-        if let Some(m) = target_monitor {
-            self.focus_monitor_id(m);
-        }
-        if let Some(t) = self.window_at(x, y, Some(id), true) {
-            let tf = self.windows[&t].frame;
-            let (fx, fy) = ((x - tf.x) / tf.w.max(1.0), (y - tf.y) / tf.h.max(1.0));
-            let (dist, dir) = [(fx, Direction::Left), (1.0 - fx, Direction::Right), (fy, Direction::Up), (1.0 - fy, Direction::Down)]
-                .into_iter()
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .expect("four edges");
-            if dist >= 0.25 {
-                self.swap_windows(id, t);
-            } else {
-                self.insert_beside_window(id, t, dir);
-            }
-        } else if let Some(ws) = target_monitor.and_then(|m| self.visible.get(&m).cloned()) {
-            if self.windows.get(&id).is_some_and(|w| w.workspace != ws) {
-                self.move_to_workspace(&ws, vec![id])?;
+        let (Some(plan), Some(dragged)) = (self.plan_drop(id, x, y), self.dragged(id)) else {
+            return Ok(());
+        };
+        log::debug!("drop {id}: {} -> {:?}", plan.label, plan.rect);
+        let from = self.windows[&id].workspace.clone();
+        apply(&mut self.workspaces, &dragged, &plan.action);
+
+        let swapped = match plan.action {
+            DropAction::Swap { target } => Some(target),
+            _ => None,
+        };
+        for moved in [Some(id), swapped].into_iter().flatten() {
+            let now = self.workspaces.iter().find(|w| w.tree.contains(moved)).map(|w| w.name.clone());
+            if let (Some(name), Some(w)) = (now, self.windows.get_mut(&moved)) {
+                w.workspace = name;
             }
         }
+        let to = self.windows[&id].workspace.clone();
+        if swapped.is_none() && from != to {
+            self.emit(Event::new("window_moved", id.to_string()).with("from", from).with("workspace", to));
+        }
+        self.focus_monitor_id(plan.monitor);
         let _ = self.focus_window(id);
         self.dirty = true;
         Ok(())
     }
 
-    fn insert_beside_window(&mut self, id: WindowId, target: WindowId, dir: Direction) {
-        let (orientation, before) = match dir {
-            Direction::Left => (Orientation::Horizontal, true),
-            Direction::Right => (Orientation::Horizontal, false),
-            Direction::Up => (Orientation::Vertical, true),
-            Direction::Down => (Orientation::Vertical, false),
-        };
-        let (Some(from), Some(to)) = (
-            self.windows.get(&id).map(|w| w.workspace.clone()),
-            self.windows.get(&target).map(|w| w.workspace.clone()),
-        ) else {
-            return;
-        };
-        self.detach(&from, id);
-        let idx = self.ws_index(&to);
-        let tree = &mut self.workspaces[idx].tree;
-        if !tree.insert_beside(id, target, orientation, before) {
-            tree.insert(id, Some(target), Some(orientation));
+    // --------------------------------------------------------- drop preview
+
+    fn set_preview(&mut self, preview: Option<Preview>) {
+        if self.preview != preview {
+            self.backend.show_preview(preview.as_ref());
+            self.preview = preview;
+        }
+    }
+
+    fn preview_drop(&mut self, id: WindowId, x: f64, y: f64) {
+        let preview = self.plan_drop(id, x, y).map(|p| Preview { rect: p.rect, label: p.label });
+        self.set_preview(preview);
+    }
+
+    fn cancel_drag(&mut self) {
+        self.held = None;
+        if self.drag.take().is_some() {
+            self.dirty = true;
+        }
+        self.set_preview(None);
+    }
+
+    /// Is a window being dragged? The daemon then calls [`Self::track_drag`]
+    /// much more often than it syncs.
+    pub fn title_drag_active(&self) -> bool {
+        self.held.is_some() || self.button_was_down
+    }
+
+    /// Follows a plain title-bar drag of a tiled window: shows the preview while
+    /// the button is held and performs the drop where it was released.
+    pub fn track_drag(&mut self) -> Result<()> {
+        if !self.config.layout.lock_tiled || self.drag.is_some() {
+            return Ok(());
+        }
+        let Some(p) = self.backend.pointer() else { return Ok(()) };
+        if !p.left_down {
+            let Some(id) = self.held.take() else { return Ok(()) };
+            self.set_preview(None);
+            self.drop_tiled(id, p.x, p.y)?;
+            self.button_was_down = false; // handled: not a second drop for `enforce_tiling`
+            return self.flush();
+        }
+        if self.held.is_none() {
+            self.held = self.find_held(p);
+        }
+        let Some(id) = self.held else { return Ok(()) };
+        let Some(frame) = self.backend.frame(id) else { return Ok(()) };
+        let target = self.tiled_targets().into_iter().find(|(i, _)| *i == id);
+        if target.is_some_and(|(_, t)| self.displacement(id, frame, t).1) {
+            // It is being resized after all: leave it to `enforce_tiling`.
+            self.held = None;
+            self.set_preview(None);
+            return Ok(());
         }
         if let Some(w) = self.windows.get_mut(&id) {
-            w.workspace = to.clone();
+            w.frame = frame;
         }
-        if from != to {
-            self.emit(Event::new("window_moved", id.to_string()).with("from", from).with("workspace", to));
+        self.preview_drop(id, p.x, p.y);
+        Ok(())
+    }
+
+    /// Has the window been moved, or resized, from where it was left? "Left"
+    /// means where we wanted it or what its app made of that.
+    fn displacement(&self, id: WindowId, f: Rect, target: Rect) -> (bool, bool) {
+        let got = self.settled.get(&id).map_or(target, |(_, got)| *got);
+        let moved = |r: Rect| (f.x - r.x).abs() > 6.0 || (f.y - r.y).abs() > 6.0;
+        let resized = |r: Rect| (f.w - r.w).abs() > 6.0 || (f.h - r.h).abs() > 6.0;
+        (moved(target) && moved(got), resized(target) && resized(got))
+    }
+
+    /// The tiled window under the pointer that was moved (not resized) by hand.
+    fn find_held(&mut self, p: Pointer) -> Option<WindowId> {
+        // The frame trails the pointer a little during a fast drag.
+        const SLACK: f64 = 100.0;
+        for (id, target) in self.tiled_targets() {
+            if self.windows.get(&id).map_or(true, |w| w.hidden || w.floating) {
+                continue;
+            }
+            let Some(f) = self.backend.frame(id) else { continue };
+            let under = p.x >= f.x - SLACK && p.x < f.right() + SLACK && p.y >= f.y - SLACK && p.y < f.bottom() + SLACK;
+            let (moved, resized) = self.displacement(id, f, target);
+            if under && moved && !resized {
+                return Some(id);
+            }
         }
-        self.dirty = true;
+        None
     }
 
     // ------------------------------------------------------- mouse dragging
@@ -1212,6 +1274,10 @@ impl WindowManager {
             MousePhase::Release => {
                 self.drag_update(ev.x, ev.y)?;
                 self.drag_finish(ev.x, ev.y)
+            }
+            MousePhase::Cancel => {
+                self.cancel_drag();
+                self.flush()
             }
         }
     }
@@ -1254,6 +1320,9 @@ impl WindowManager {
                     w.frame.x = nx;
                     w.frame.y = ny;
                 }
+                if d.tiled {
+                    self.preview_drop(d.id, x, y);
+                }
             }
             (DragAction::Resize, false) => {
                 let r = resize_rect(d.start_frame, dx, dy, d.left, d.top);
@@ -1293,6 +1362,7 @@ impl WindowManager {
 
     fn drag_finish(&mut self, x: f64, y: f64) -> Result<()> {
         let Some(d) = self.drag.take() else { return Ok(()) };
+        self.set_preview(None);
         if d.tiled && d.action == DragAction::Move {
             self.drop_tiled(d.id, x, y)?;
         }
@@ -2047,7 +2117,7 @@ mod tests {
         // it follows the pointer (+500,+20), and layout enforcement stays out of the way
         m.sync().unwrap();
         assert!(near(b.frame(1), 500.0, 20.0, 500.0, 600.0), "{:?}", b.frame(1));
-        m.mouse(mouse(MousePhase::Release, DragAction::Move, 750.0, 300.0)).unwrap(); // middle of B
+        m.mouse(mouse(MousePhase::Release, DragAction::Move, 640.0, 300.0)).unwrap(); // B, off centre
         assert!(near(b.frame(1), 500.0, 0.0, 500.0, 600.0));
         assert!(near(b.frame(2), 0.0, 0.0, 500.0, 600.0));
     }
@@ -2085,7 +2155,7 @@ mod tests {
         b.add_window_at(2, "B", Rect::new(1100.0, 100.0, 300.0, 200.0));
         m.sync().unwrap();
         m.mouse(mouse(MousePhase::Press, DragAction::Move, 200.0, 200.0)).unwrap();
-        m.mouse(mouse(MousePhase::Release, DragAction::Move, 1400.0, 300.0)).unwrap(); // middle of B
+        m.mouse(mouse(MousePhase::Release, DragAction::Move, 1224.0, 300.0)).unwrap(); // B, off centre
         assert!(near(b.frame(1), 1000.0, 0.0, 800.0, 600.0), "{:?}", b.frame(1));
         assert!(near(b.frame(2), 0.0, 0.0, 1000.0, 600.0), "{:?}", b.frame(2));
         m.sync().unwrap();
@@ -2142,6 +2212,344 @@ mod tests {
         assert_eq!(status(&mut m)["workspace"], "1");
         assert_eq!(b.0.borrow().focused, Some(1), "focus handed back to a visible window");
         assert!(near(b.frame(1), 0.0, 0.0, 1000.0, 600.0));
+    }
+
+    // ----------------------------------------------------- drop zones
+
+    /// Modifier-drags window 1 to `(x, y)`, checks that the window ends up
+    /// exactly where the plan said, and returns the plan.
+    fn drop_at(m: &mut WindowManager, b: &MockBackend, x: f64, y: f64) -> DropPlan {
+        let (sx, sy) = b.frame(1).center();
+        m.mouse(mouse(MousePhase::Press, DragAction::Move, sx, sy)).unwrap();
+        m.mouse(mouse(MousePhase::Drag, DragAction::Move, x, y)).unwrap();
+        let plan = m.plan_drop(1, x, y).unwrap();
+        let shown = Preview { rect: plan.rect, label: plan.label.clone() };
+        assert_eq!(b.preview(), Some(shown), "preview at ({x}, {y})");
+        m.mouse(mouse(MousePhase::Release, DragAction::Move, x, y)).unwrap();
+        assert_eq!(b.preview(), None, "preview gone after release");
+        let got = b.frame(1);
+        assert!(got.approx_eq(&plan.rect, 1.5), "at ({x}, {y}): planned {:?}, got {got:?}", plan.rect);
+        plan
+    }
+
+    fn pair() -> (WindowManager, MockBackend) {
+        let (mut m, b) = setup(Config::default());
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        (m, b)
+    }
+
+    #[test]
+    fn every_zone_of_the_target() {
+        let split = |side| DropAction::Split { target: 2, side };
+        let swap = DropAction::Swap { target: 2 };
+        // B fills x 500..1000, y 0..600
+        for (x, y, action, label) in [
+            (510.0, 300.0, split(Direction::Left), "Split left"),
+            (990.0, 300.0, split(Direction::Right), "Split right"),
+            (750.0, 10.0, split(Direction::Up), "Split above"),
+            (750.0, 590.0, split(Direction::Down), "Split below"),
+            (750.0, 300.0, DropAction::Stack { target: 2 }, "Stack (2 windows)"),
+            (640.0, 300.0, swap.clone(), "Swap"),
+            (750.0, 900.0, DropAction::Return, "Return"),
+        ] {
+            let (mut m, b) = pair();
+            let plan = drop_at(&mut m, &b, x, y);
+            assert_eq!((plan.action, plan.label.as_str()), (action, label), "at ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn empty_monitor_takes_the_window() {
+        let (mut m, b) = setup2(Config::default());
+        b.add_window_at(1, "A", Rect::new(100.0, 100.0, 300.0, 200.0));
+        b.add_window_at(2, "B", Rect::new(120.0, 120.0, 300.0, 200.0));
+        m.sync().unwrap();
+        let plan = drop_at(&mut m, &b, 1500.0, 300.0);
+        assert_eq!(plan.action, DropAction::MoveTo { workspace: "2".into() });
+        assert_eq!(plan.rect, M2);
+    }
+
+    #[test]
+    fn a_gap_on_an_occupied_monitor_returns_the_window() {
+        let (mut m, b) = setup2(Config::default());
+        b.add_window_at(1, "A", Rect::new(100.0, 100.0, 300.0, 200.0));
+        b.add_window_at(2, "C", Rect::new(1100.0, 100.0, 300.0, 200.0));
+        let mut cfg = Config::default();
+        cfg.gaps.outer = crate::application::config::Outer { left: 0, right: 0, top: 0, bottom: 50 };
+        m.reconfigure(cfg).unwrap();
+        m.sync().unwrap();
+        let home = b.frame(1);
+        let plan = drop_at(&mut m, &b, 1400.0, 580.0);
+        assert_eq!(plan.action, DropAction::Return);
+        assert_eq!(b.frame(1), home);
+    }
+
+    #[test]
+    fn plan_and_drop_agree_everywhere() {
+        for x in (5..1000).step_by(55) {
+            for y in (5..600).step_by(55) {
+                let (mut m, b) = setup(Config::default());
+                stacked(&mut m, &b);
+                drop_at(&mut m, &b, x as f64, y as f64);
+            }
+        }
+    }
+
+    #[test]
+    fn plan_and_drop_agree_with_slots_and_two_monitors() {
+        for x in (5..1800).step_by(95) {
+            for y in (5..600).step_by(85) {
+                let (mut m, b) = setup2(Config::default());
+                with_tree(
+                    &mut m,
+                    r#"{ "workspaces": [
+                        { "name": "1", "root": { "children": [
+                            { "layout": "accordion-vertical", "children": [
+                                { "window": { "app": "^Work$" } }, { "window": { "app": "^Other$" } } ] },
+                            { "window": { "app": "^Term$" } } ] } },
+                        { "name": "2", "root": { "layout": "accordion-vertical", "children": [
+                            { "window": { "app": "^Vlc$" } } ] } } ] }"#,
+                );
+                for (id, app) in [(1, "Term"), (2, "Work"), (3, "Other"), (4, "Vlc")] {
+                    b.add_window(id, app, "");
+                }
+                m.sync().unwrap();
+                drop_at(&mut m, &b, x as f64, y as f64);
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_that_would_be_too_small_is_not_offered() {
+        let backend = MockBackend::new(Rect::new(0.0, 0.0, 1000.0, 380.0));
+        let mut cfg = Config::default();
+        cfg.gaps.inner = 0;
+        cfg.gaps.outer = crate::application::config::Outer { left: 0, right: 0, top: 0, bottom: 0 };
+        let mut m = WindowManager::new(Box::new(backend.clone()), cfg).unwrap();
+        backend.add_window(1, "A", "");
+        backend.add_window(2, "B", "");
+        m.sync().unwrap();
+        let plan = drop_at(&mut m, &backend, 750.0, 370.0); // bottom edge: 190px each
+        assert_eq!(plan.action, DropAction::Stack { target: 2 });
+        assert_eq!(plan.label, "Stack (2 windows, too small to split)");
+    }
+
+    #[test]
+    fn a_crowded_row_can_still_be_reordered() {
+        let (mut m, b) = setup(Config::default());
+        for id in 1..=4 {
+            b.add_window(id, &format!("App{id}"), "");
+        }
+        m.sync().unwrap(); // four columns of 250px, already under the minimum
+        let plan = drop_at(&mut m, &b, 990.0, 300.0);
+        assert_eq!(plan.action, DropAction::Split { target: 4, side: Direction::Right });
+    }
+
+    #[test]
+    fn an_edge_drop_splits_the_whole_stack() {
+        let (mut m, b) = setup(Config::default());
+        stacked(&mut m, &b); // 1 on the left, 2 and 3 on the right
+        m.execute(Command::Layout { layout: "accordion-vertical".parse().unwrap() }).unwrap();
+        drop_at(&mut m, &b, 750.0, 10.0);
+        assert!(near(b.frame(1), 0.0, 0.0, 1000.0, 300.0), "{:?}", b.frame(1));
+        assert!(b.frame(2).y >= 300.0 && b.frame(3).y >= 300.0, "stack is below");
+    }
+
+    /// Stacked windows overlap exactly.
+    fn no_padding() -> Config {
+        let mut cfg = Config::default();
+        cfg.layout.accordion_padding = 0;
+        cfg
+    }
+
+    /// 1 on the left; 2 and 3 in an accordion on the right.
+    fn one_beside_a_stack() -> (WindowManager, MockBackend) {
+        let (mut m, b) = setup(no_padding());
+        stacked(&mut m, &b);
+        m.execute(Command::Layout { layout: "accordion-vertical".parse().unwrap() }).unwrap();
+        (m, b)
+    }
+
+    #[test]
+    fn a_centre_drop_joins_an_existing_stack() {
+        let (mut m, b) = one_beside_a_stack();
+        let plan = drop_at(&mut m, &b, 750.0, 300.0);
+        assert_eq!(plan.label, "Stack (3 windows)");
+        m.sync().unwrap();
+        for id in 1..=3 {
+            assert_eq!(b.frame(id), b.frame(1), "window {id}");
+        }
+    }
+
+    #[test]
+    fn a_centre_drop_within_its_own_stack_returns() {
+        let (mut m, b) = one_beside_a_stack();
+        drop_at(&mut m, &b, 750.0, 300.0); // 1 joins: all three in one stack
+        let (x, y) = b.frame(1).center();
+        let plan = drop_at(&mut m, &b, x, y);
+        assert_eq!((plan.action, plan.label.as_str()), (DropAction::Return, "Return (already stacked)"));
+    }
+
+    #[test]
+    fn an_edge_drop_takes_a_window_out_of_its_stack() {
+        let (mut m, b) = one_beside_a_stack();
+        drop_at(&mut m, &b, 750.0, 300.0);
+        let f = b.frame(1);
+        drop_at(&mut m, &b, f.x + 10.0, f.center().1);
+        assert!(b.frame(1).right() <= b.frame(2).x, "left of the rest");
+        assert_eq!(b.frame(2), b.frame(3), "the others stay stacked");
+    }
+
+    #[test]
+    fn a_centre_drop_stacks_across_monitors() {
+        let (mut m, b) = setup2(no_padding());
+        b.add_window_at(1, "A", Rect::new(100.0, 100.0, 300.0, 200.0));
+        b.add_window_at(2, "B", Rect::new(1100.0, 100.0, 300.0, 200.0));
+        m.sync().unwrap();
+        m.take_events();
+        let plan = drop_at(&mut m, &b, 1400.0, 300.0);
+        assert_eq!(plan.label, "Stack (2 windows)");
+        assert_eq!((b.frame(1), b.frame(2)), (M2, M2));
+        assert!(m.take_events().iter().any(|e| e.name == "window_moved"));
+    }
+
+    #[test]
+    fn a_plain_title_bar_drop_on_the_centre_stacks() {
+        let (mut m, b) = setup(no_padding());
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        hand_drag(&mut m, &b, 1, Rect::new(300.0, 100.0, 500.0, 600.0), (750.0, 300.0));
+        m.sync().unwrap();
+        assert_eq!(b.frame(1), Rect::new(0.0, 0.0, 1000.0, 600.0));
+        assert_eq!(b.frame(2), b.frame(1));
+    }
+
+    // --------------------------------------------------------- drop preview
+
+    /// Picks up window 1 of `pair` by its title bar and carries it over B.
+    fn pick_up(m: &mut WindowManager, b: &MockBackend) {
+        b.set_pointer(250.0, 10.0, true);
+        m.sync().unwrap();
+        b.set_window_frame(1, Rect::new(500.0, 290.0, 500.0, 600.0));
+        b.set_pointer(750.0, 300.0, true);
+        m.track_drag().unwrap();
+    }
+
+    #[test]
+    fn a_title_bar_drag_previews_and_drops_where_released() {
+        let (mut m, b) = setup(no_padding());
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        pick_up(&mut m, &b);
+        assert_eq!(b.preview().unwrap().label, "Stack (2 windows)");
+        assert!(m.title_drag_active());
+        b.set_pointer(990.0, 300.0, true);
+        m.track_drag().unwrap();
+        let shown = b.preview().unwrap();
+        assert_eq!(shown.label, "Split right");
+
+        b.set_pointer(990.0, 300.0, false);
+        m.track_drag().unwrap(); // no full sync needed
+        assert_eq!(b.preview(), None);
+        assert_eq!(b.frame(1), shown.rect);
+        b.set_pointer(100.0, 100.0, false); // moving on changes nothing
+        m.sync().unwrap();
+        assert_eq!(b.frame(1), shown.rect);
+        assert!(!m.title_drag_active());
+    }
+
+    #[test]
+    fn a_click_or_a_border_drag_shows_no_preview() {
+        let (mut m, b) = pair();
+        b.set_pointer(250.0, 10.0, true);
+        m.sync().unwrap();
+        assert_eq!(b.preview(), None, "click");
+        b.set_window_frame(1, Rect::new(0.0, 0.0, 600.0, 600.0));
+        b.set_pointer(600.0, 300.0, true);
+        m.sync().unwrap();
+        assert_eq!(b.preview(), None, "resize");
+    }
+
+    #[test]
+    fn a_window_that_keeps_its_own_size_still_gets_a_preview() {
+        let (mut m, b) = setup(no_padding());
+        b.add_window(1, "A", "");
+        b.set_stubborn(1); // stays 400x300 at (50, 50)
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        b.set_pointer(100.0, 60.0, true);
+        m.sync().unwrap();
+        b.set_window_frame(1, Rect::new(700.0, 290.0, 400.0, 300.0));
+        b.set_pointer(750.0, 300.0, true);
+        m.track_drag().unwrap();
+        assert_eq!(b.preview().unwrap().label, "Stack (2 windows)");
+    }
+
+    #[test]
+    fn a_move_that_turns_into_a_resize_loses_its_preview() {
+        let (mut m, b) = setup(no_padding());
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        pick_up(&mut m, &b);
+        b.set_window_frame(1, Rect::new(500.0, 290.0, 300.0, 600.0));
+        m.track_drag().unwrap();
+        assert_eq!(b.preview(), None);
+    }
+
+    #[test]
+    fn no_title_bar_preview_without_the_lock() {
+        let mut cfg = Config::default();
+        cfg.layout.lock_tiled = false;
+        let (mut m, b) = setup(cfg);
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        pick_up(&mut m, &b);
+        assert_eq!(b.preview(), None);
+    }
+
+    #[test]
+    fn the_preview_goes_away_when_the_drag_is_cancelled() {
+        let (mut m, b) = pair();
+        let press = mouse(MousePhase::Press, DragAction::Move, 100.0, 100.0);
+        let drag = mouse(MousePhase::Drag, DragAction::Move, 990.0, 300.0);
+        // the release is lost
+        m.mouse(press).unwrap();
+        m.mouse(drag).unwrap();
+        assert!(b.preview().is_some());
+        m.mouse(mouse(MousePhase::Cancel, DragAction::Move, 0.0, 0.0)).unwrap();
+        assert_eq!(b.preview(), None);
+        assert_eq!(b.frame(1), Rect::new(0.0, 0.0, 500.0, 600.0), "back home");
+        // reload, shutdown, closed window
+        for cancel in 0..3 {
+            let (mut m, b) = pair();
+            m.mouse(press).unwrap();
+            m.mouse(drag).unwrap();
+            match cancel {
+                0 => m.reconfigure(Config::default()).unwrap(),
+                1 => m.release_all(),
+                _ => {
+                    b.remove_window(1);
+                    m.sync().unwrap();
+                }
+            }
+            assert_eq!(b.preview(), None, "case {cancel}");
+        }
+    }
+
+    #[test]
+    fn floating_windows_have_no_preview() {
+        let (mut m, b) = pair();
+        m.execute(Command::Float { mode: FloatMode::On, selector: sel(&[1]) }).unwrap();
+        let (x, y) = b.frame(1).center();
+        m.mouse(mouse(MousePhase::Press, DragAction::Move, x, y)).unwrap();
+        m.mouse(mouse(MousePhase::Drag, DragAction::Move, x + 50.0, y)).unwrap();
+        assert_eq!(b.preview(), None);
     }
 
     // ------------------------------------------------ plain drag & drop (i3 style)
@@ -2229,11 +2637,11 @@ mod tests {
     }
 
     #[test]
-    fn dropping_in_the_middle_of_a_window_swaps() {
+    fn dropping_off_centre_swaps() {
         let (mut m, b) = setup(Config::default());
         three(&mut m, &b);
         let third = 1000.0 / 3.0;
-        hand_drag(&mut m, &b, 1, Rect::new(300.0, 100.0, third, 600.0), (2.5 * third, 300.0));
+        hand_drag(&mut m, &b, 1, Rect::new(300.0, 100.0, third, 600.0), (2.28 * third, 300.0));
         assert!(near(b.frame(3), 0.0, 0.0, third, 600.0), "C {:?}", b.frame(3));
         assert!(near(b.frame(1), 2.0 * third, 0.0, third, 600.0), "A {:?}", b.frame(1));
         assert!(near(b.frame(2), third, 0.0, third, 600.0), "B untouched");

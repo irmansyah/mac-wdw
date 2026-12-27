@@ -87,6 +87,11 @@ extern "C" fn callback(_proxy: *mut c_void, ty: u32, event: CFTypeRef, user: *mu
     let st = unsafe { &*(user as *const TapState) };
 
     if ty == TAP_DISABLED_TIMEOUT || ty == TAP_DISABLED_USER {
+        if let Some(action) = st.active.take() {
+            // The release may be lost: don't leave the drag (and its preview) stuck.
+            let cancel = MouseEvent { phase: MousePhase::Cancel, action, x: 0.0, y: 0.0 };
+            let _ = st.tx.send(Inbound::Mouse(cancel));
+        }
         unsafe { CGEventTapEnable(st.tap.get(), true) };
         return event;
     }

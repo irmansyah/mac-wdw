@@ -70,6 +70,8 @@ pub enum MousePhase {
     Press,
     Drag,
     Release,
+    /// The release will never arrive: forget the drag.
+    Cancel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

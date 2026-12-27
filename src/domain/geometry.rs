@@ -34,6 +34,13 @@ impl Rect {
             (self.h - top - bottom).max(1.0),
         )
     }
+    /// From window coordinates (origin top-left of the primary display, y down)
+    /// to Cocoa's (origin bottom-left of the primary display, y up). Holds for
+    /// every monitor, wherever it sits relative to the primary one.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn to_cocoa(&self, primary_height: f64) -> Rect {
+        Rect::new(self.x, primary_height - self.bottom(), self.w, self.h)
+    }
     /// True when every edge is within `tol` pixels of `other`.
     pub fn approx_eq(&self, other: &Rect, tol: f64) -> bool {
         (self.x - other.x).abs() <= tol
@@ -200,6 +207,14 @@ pub fn neighbor(rects: &[(WindowId, Rect)], from: WindowId, dir: Direction) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_to_cocoa_on_both_monitors() {
+        // 2560x1440 main, 1440x900 to its right and 163 lower
+        assert_eq!(Rect::new(0.0, 0.0, 2560.0, 1440.0).to_cocoa(1440.0), Rect::new(0.0, 0.0, 2560.0, 1440.0));
+        assert_eq!(Rect::new(8.0, 8.0, 100.0, 50.0).to_cocoa(1440.0), Rect::new(8.0, 1382.0, 100.0, 50.0));
+        assert_eq!(Rect::new(2560.0, 163.0, 1440.0, 900.0).to_cocoa(1440.0), Rect::new(2560.0, 377.0, 1440.0, 900.0));
+    }
 
     #[test]
     fn neighbor_picks_adjacent() {

@@ -28,6 +28,7 @@ use core_graphics::window::{
 };
 
 use crate::application::ports::WindowBackend;
+use crate::domain::drop::Preview;
 use crate::domain::geometry::Rect;
 use crate::domain::monitor::Monitor;
 use crate::domain::mouse::Pointer;
@@ -381,6 +382,10 @@ impl WindowBackend for MacBackend {
 
     fn set_park_position(&mut self, point: Option<(f64, f64)>) {
         self.park = point;
+    }
+
+    fn show_preview(&mut self, preview: Option<&Preview>) {
+        super::overlay_macos::show(preview.cloned());
     }
 
     fn focus(&mut self, id: WindowId) -> Result<()> {

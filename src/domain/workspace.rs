@@ -26,7 +26,7 @@ impl SlotMatch {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Workspace {
     pub name: String,
     pub tree: TilingTree,
@@ -48,6 +48,31 @@ impl Workspace {
             slots: BTreeMap::new(),
             slot_of: HashMap::new(),
         }
+    }
+
+    /// Removes a tiled window from the tree, leaving its slot behind.
+    pub fn detach(&mut self, id: WindowId) {
+        match self.slot_of.remove(&id) {
+            Some(slot) => {
+                self.tree.vacate(id, slot);
+            }
+            None => {
+                self.tree.remove(id);
+            }
+        }
+    }
+
+    /// Takes in a window from another workspace: into a matching slot of this
+    /// one if there is one, else at the end.
+    pub fn adopt(&mut self, id: WindowId, app: &str, app_id: &str, title: &str) {
+        if let Some(slot) = self.specific_slot(app, app_id, title).or_else(|| self.any_slot()) {
+            if self.tree.fill_slot(slot, id) {
+                self.slot_of.insert(id, slot);
+                return;
+            }
+        }
+        let split = self.next_split.take();
+        self.tree.insert(id, None, split);
     }
 
     fn free(&self, id: SlotId) -> bool {

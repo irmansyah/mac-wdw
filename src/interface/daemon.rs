@@ -5,10 +5,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::{Command as Proc, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
@@ -87,8 +87,20 @@ pub fn run(config_path: PathBuf) -> Result<()> {
     }
     d.pump();
 
+    // While the button is down a title-bar drag is followed more closely.
+    const DRAG_POLL: Duration = Duration::from_millis(30);
+    let mut drag_poll = Instant::now() + DRAG_POLL;
     while d.running {
-        match rx.recv() {
+        let next = if d.manager.title_drag_active() {
+            if Instant::now() >= drag_poll {
+                d.drag_tick();
+                drag_poll = Instant::now() + DRAG_POLL;
+            }
+            rx.recv_timeout(drag_poll.saturating_duration_since(Instant::now()))
+        } else {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        };
+        match next {
             Ok(Inbound::Tick) if stop.load(Ordering::SeqCst) => d.running = false,
             Ok(Inbound::Tick) => d.tick(),
             Ok(Inbound::Event(ev)) => {
@@ -111,7 +123,8 @@ pub fn run(config_path: PathBuf) -> Result<()> {
                     thread::sleep(Duration::from_millis(100));
                 }
             }
-            Err(_) => break,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
     }
     d.manager.release_all();
@@ -124,6 +137,14 @@ impl Daemon {
     fn tick(&mut self) {
         if let Err(e) = self.manager.sync() {
             log::warn!("sync failed: {e:#}");
+        }
+        self.queue.extend(self.manager.take_events());
+        self.pump();
+    }
+
+    fn drag_tick(&mut self) {
+        if let Err(e) = self.manager.track_drag() {
+            log::warn!("drag tracking failed: {e:#}");
         }
         self.queue.extend(self.manager.take_events());
         self.pump();
