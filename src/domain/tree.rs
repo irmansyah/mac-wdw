@@ -165,6 +165,36 @@ impl Container {
         true
     }
 
+    /// The container that directly holds the window.
+    fn parent_of(&self, id: WindowId) -> Option<&Container> {
+        if self.children.iter().any(|n| matches!(n, Node::Window(w) if *w == id)) {
+            return Some(self);
+        }
+        self.children.iter().find_map(|n| match n {
+            Node::Container(c) => c.parent_of(id),
+            _ => None,
+        })
+    }
+
+    /// Puts `new` on the same accordion page stack as `target`, making one if
+    /// `target` is not in a stack yet.
+    fn stack_onto(&mut self, target: WindowId, new: WindowId) -> bool {
+        let Some(i) = self.children.iter().position(|c| c.contains(target)) else { return false };
+        if let Node::Container(c) = &mut self.children[i] {
+            return c.stack_onto(target, new);
+        }
+        if self.accordion {
+            self.insert_at(i + 1, Node::Window(new));
+        } else {
+            let mut stack = Container::new(Orientation::Vertical);
+            stack.accordion = true;
+            stack.children = vec![Node::Window(target), Node::Window(new)];
+            stack.weights = vec![0.5, 0.5];
+            self.children[i] = Node::Container(stack);
+        }
+        true
+    }
+
     fn remove(&mut self, id: WindowId) -> bool {
         if let Some(i) = self
             .children
@@ -527,6 +557,27 @@ impl TilingTree {
         true
     }
 
+    /// Stacks `new` with `target` in an accordion. Returns false if `target`
+    /// is not in this tree.
+    pub fn stack(&mut self, new: WindowId, target: WindowId) -> bool {
+        self.root.stack_onto(target, new)
+    }
+
+    /// Are both windows directly in the same accordion?
+    pub fn stacked_together(&self, a: WindowId, b: WindowId) -> bool {
+        self.root
+            .parent_of(a)
+            .is_some_and(|p| p.accordion && p.children.iter().any(|n| matches!(n, Node::Window(w) if *w == b)))
+    }
+
+    /// Number of windows in the accordion holding `id` (0: not in one).
+    pub fn stack_size(&self, id: WindowId) -> usize {
+        let Some(stack) = self.root.parent_of(id).filter(|p| p.accordion) else { return 0 };
+        let mut windows = vec![];
+        stack.collect(&mut windows);
+        windows.len()
+    }
+
     pub fn remove(&mut self, id: WindowId) -> bool {
         self.root.remove(id)
     }
@@ -750,6 +801,23 @@ mod tests {
                 assert_eq!(rect_of(&l, id), Rect::new(0.0, 300.0, 1000.0, 300.0), "stack of {windows}");
             }
         }
+    }
+
+    #[test]
+    fn stack_makes_an_accordion_and_then_joins_it() {
+        let mut t = TilingTree::new();
+        t.insert(1, None, None);
+        t.insert(2, Some(1), None);
+        assert!(t.stack(3, 2));
+        assert!(t.stacked_together(2, 3) && !t.stacked_together(1, 2));
+        assert!(t.stack(4, 2));
+        assert_eq!((t.stack_size(4), t.stack_size(1)), (3, 0));
+        let l = t.layout_with(AREA, 0.0, 0.0);
+        assert_eq!(rect_of(&l, 1), Rect::new(0.0, 0.0, 500.0, 600.0));
+        for id in 2..=4 {
+            assert_eq!(rect_of(&l, id), Rect::new(500.0, 0.0, 500.0, 600.0));
+        }
+        assert!(!t.stack(9, 77));
     }
 
     #[test]

@@ -115,9 +115,11 @@ laid out again:
 
 | what you do | what happens |
 |---|---|
-| drop it on the **middle** of another window | the two swap places |
-| drop it on another window's **left / right / top / bottom edge** | it is inserted beside that window (new split) |
-| drop it on another monitor | it joins that monitor's workspace (beside the window you dropped on) |
+| drop it on the **centre** of another window (middle 30% × 30%) | they share an accordion (stack) |
+| drop it on another window's **left / right / top / bottom edge** (outer 20%) | it is inserted beside that window, or beside the whole stack it is in |
+| the same, but a window would end up under 300×200 | it is stacked instead |
+| drop it **anywhere else on** another window | the two swap places |
+| drop it on another monitor | the same zones apply to a window there; an empty monitor takes it |
 | drop it anywhere else | it returns to its own place |
 | drag a window's **left/right border** | the width split moves (the neighbour gives way), and sticks |
 | drag a window's **top/bottom border** | the height split moves the same way (needs a window above/below to trade with) |
@@ -136,7 +138,7 @@ Works anywhere on a window and the click is consumed (the app underneath never s
 | | move | resize |
 |---|---|---|
 | floating | follows the pointer | corner nearest the grab point |
-| tiled | follows the pointer; **drop on another window to swap**, on another monitor to join it | moves the split boundary |
+| tiled | follows the pointer; **drops like a title-bar drag** (stack, split or swap, see above) | moves the split boundary |
 
 Needs the Accessibility permission (CGEventTap). `modifier` accepts `alt`, `cmd`, `ctrl`, `shift` or `"cmd+shift"`.
 

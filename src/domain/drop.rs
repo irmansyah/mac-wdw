@@ -40,6 +40,8 @@ pub fn zone_at(frame: Rect, x: f64, y: f64) -> Zone {
 pub enum DropAction {
     Swap { target: WindowId },
     Split { target: WindowId, side: Direction },
+    /// Share an accordion with the target.
+    Stack { target: WindowId },
     /// Join the (empty) workspace of another monitor.
     MoveTo { workspace: String },
     /// Back to where it was.
@@ -82,6 +84,14 @@ pub struct Scene<'a> {
     pub min_tile: (f64, f64),
 }
 
+struct Outcome {
+    monitor: MonitorId,
+    rect: Rect,
+    after: Vec<(WindowId, Rect)>,
+    /// Windows in the accordion the dragged one ends up in.
+    stack: usize,
+}
+
 impl Scene<'_> {
     fn layout(&self, screen: &Screen, workspace: &Workspace) -> Vec<(WindowId, Rect)> {
         workspace.tree.layout_with(screen.area, screen.gap, self.accordion_pad)
@@ -92,14 +102,15 @@ impl Scene<'_> {
         self.screens.iter().flat_map(|s| self.layout(s, s.workspace)).collect()
     }
 
-    /// The monitor and frame `id` would get after `action`.
-    fn outcome(&self, dragged: &Dragged, action: &DropAction) -> Option<(MonitorId, Rect, Vec<(WindowId, Rect)>)> {
+    /// What the screens would look like after `action`.
+    fn outcome(&self, dragged: &Dragged, action: &DropAction) -> Option<Outcome> {
         let mut spaces: Vec<Workspace> = self.screens.iter().map(|s| s.workspace.clone()).collect();
         apply(&mut spaces, dragged, action);
         let i = spaces.iter().position(|w| w.tree.contains(dragged.id))?;
         let after = self.layout(&self.screens[i], &spaces[i]);
         let rect = after.iter().find(|(id, _)| *id == dragged.id)?.1;
-        Some((self.screens[i].monitor, rect, after))
+        let stack = spaces[i].tree.stack_size(dragged.id);
+        Some(Outcome { monitor: self.screens[i].monitor, rect, after, stack })
     }
 
     /// Would any window shrink below the minimum?
@@ -125,10 +136,24 @@ pub fn plan_drop(scene: &Scene, dragged: &Dragged, x: f64, y: f64) -> Option<Dro
         *id != dragged.id && x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
     });
 
+    // Stacking with a window it already shares a stack with changes nothing.
+    let stack_with = |target| {
+        if home.workspace.tree.stacked_together(dragged.id, target) {
+            (DropAction::Return, Some("already stacked"))
+        } else {
+            (DropAction::Stack { target }, None)
+        }
+    };
+    let mut note = None;
     let mut action = match (tile, under) {
         (Some(&(target, frame)), _) => match zone_at(frame, x, y) {
             Zone::Edge(side) => DropAction::Split { target, side },
-            Zone::Center | Zone::Rest => DropAction::Swap { target },
+            Zone::Center => {
+                let (action, why) = stack_with(target);
+                note = why;
+                action
+            }
+            Zone::Rest => DropAction::Swap { target },
         },
         (None, Some(s)) if s.monitor != home.monitor && s.workspace.tree.windows().is_empty() => {
             DropAction::MoveTo { workspace: s.workspace.name.clone() }
@@ -136,17 +161,17 @@ pub fn plan_drop(scene: &Scene, dragged: &Dragged, x: f64, y: f64) -> Option<Dro
         _ => DropAction::Return,
     };
 
-    let (mut monitor, mut rect, after) = scene.outcome(dragged, &action)?;
-    let mut note = "";
+    let mut outcome = scene.outcome(dragged, &action)?;
     if let DropAction::Split { target, .. } = action {
-        if scene.too_small(&after) {
-            action = DropAction::Swap { target };
-            (monitor, rect, _) = scene.outcome(dragged, &action)?;
-            note = " (too small to split)";
+        if scene.too_small(&outcome.after) {
+            action = stack_with(target).0;
+            outcome = scene.outcome(dragged, &action)?;
+            note = Some("too small to split");
         }
     }
     let what = match &action {
         DropAction::Swap { .. } => "Swap",
+        DropAction::Stack { .. } => "Stack",
         DropAction::Split { side: Direction::Left, .. } => "Split left",
         DropAction::Split { side: Direction::Right, .. } => "Split right",
         DropAction::Split { side: Direction::Up, .. } => "Split above",
@@ -154,7 +179,10 @@ pub fn plan_drop(scene: &Scene, dragged: &Dragged, x: f64, y: f64) -> Option<Dro
         DropAction::MoveTo { .. } => "Move here",
         DropAction::Return => "Return",
     };
-    Some(DropPlan { action, monitor, rect, label: format!("{what}{note}") })
+    let count = matches!(action, DropAction::Stack { .. }).then(|| format!("{} windows", outcome.stack));
+    let details: Vec<String> = count.into_iter().chain(note.map(String::from)).collect();
+    let label = if details.is_empty() { what.to_string() } else { format!("{what} ({})", details.join(", ")) };
+    Some(DropPlan { action, monitor: outcome.monitor, rect: outcome.rect, label })
 }
 
 /// Performs `action` on the workspace trees.
@@ -192,6 +220,15 @@ pub fn apply(spaces: &mut [Workspace], dragged: &Dragged, action: &DropAction) {
             };
             spaces[from].detach(id);
             spaces[to].tree.insert_beside(id, target, orientation, before);
+        }
+        DropAction::Stack { target } => {
+            let target = *target;
+            let Some(to) = find(spaces, target).filter(|_| target != id) else { return };
+            if from == to && spaces[to].tree.stacked_together(id, target) {
+                return;
+            }
+            spaces[from].detach(id);
+            spaces[to].tree.stack(id, target);
         }
         DropAction::MoveTo { workspace } => {
             let Some(to) = spaces.iter().position(|w| &w.name == workspace) else { return };

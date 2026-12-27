@@ -2006,7 +2006,7 @@ mod tests {
         // it follows the pointer (+500,+20), and layout enforcement stays out of the way
         m.sync().unwrap();
         assert!(near(b.frame(1), 500.0, 20.0, 500.0, 600.0), "{:?}", b.frame(1));
-        m.mouse(mouse(MousePhase::Release, DragAction::Move, 750.0, 300.0)).unwrap(); // middle of B
+        m.mouse(mouse(MousePhase::Release, DragAction::Move, 640.0, 300.0)).unwrap(); // B, off centre
         assert!(near(b.frame(1), 500.0, 0.0, 500.0, 600.0));
         assert!(near(b.frame(2), 0.0, 0.0, 500.0, 600.0));
     }
@@ -2044,7 +2044,7 @@ mod tests {
         b.add_window_at(2, "B", Rect::new(1100.0, 100.0, 300.0, 200.0));
         m.sync().unwrap();
         m.mouse(mouse(MousePhase::Press, DragAction::Move, 200.0, 200.0)).unwrap();
-        m.mouse(mouse(MousePhase::Release, DragAction::Move, 1400.0, 300.0)).unwrap(); // middle of B
+        m.mouse(mouse(MousePhase::Release, DragAction::Move, 1224.0, 300.0)).unwrap(); // B, off centre
         assert!(near(b.frame(1), 1000.0, 0.0, 800.0, 600.0), "{:?}", b.frame(1));
         assert!(near(b.frame(2), 0.0, 0.0, 1000.0, 600.0), "{:?}", b.frame(2));
         m.sync().unwrap();
@@ -2136,7 +2136,7 @@ mod tests {
             (990.0, 300.0, split(Direction::Right), "Split right"),
             (750.0, 10.0, split(Direction::Up), "Split above"),
             (750.0, 590.0, split(Direction::Down), "Split below"),
-            (750.0, 300.0, swap.clone(), "Swap"), // centre: stacks from stage 2 on
+            (750.0, 300.0, DropAction::Stack { target: 2 }, "Stack (2 windows)"),
             (640.0, 300.0, swap.clone(), "Swap"),
             (750.0, 900.0, DropAction::Return, "Return"),
         ] {
@@ -2218,8 +2218,8 @@ mod tests {
         backend.add_window(2, "B", "");
         m.sync().unwrap();
         let plan = drop_at(&mut m, &backend, 750.0, 370.0); // bottom edge: 190px each
-        assert_eq!(plan.action, DropAction::Swap { target: 2 });
-        assert_eq!(plan.label, "Swap (too small to split)");
+        assert_eq!(plan.action, DropAction::Stack { target: 2 });
+        assert_eq!(plan.label, "Stack (2 windows, too small to split)");
     }
 
     #[test]
@@ -2241,6 +2241,76 @@ mod tests {
         drop_at(&mut m, &b, 750.0, 10.0);
         assert!(near(b.frame(1), 0.0, 0.0, 1000.0, 300.0), "{:?}", b.frame(1));
         assert!(b.frame(2).y >= 300.0 && b.frame(3).y >= 300.0, "stack is below");
+    }
+
+    /// Stacked windows overlap exactly.
+    fn no_padding() -> Config {
+        let mut cfg = Config::default();
+        cfg.layout.accordion_padding = 0;
+        cfg
+    }
+
+    /// 1 on the left; 2 and 3 in an accordion on the right.
+    fn one_beside_a_stack() -> (WindowManager, MockBackend) {
+        let (mut m, b) = setup(no_padding());
+        stacked(&mut m, &b);
+        m.execute(Command::Layout { layout: "accordion-vertical".parse().unwrap() }).unwrap();
+        (m, b)
+    }
+
+    #[test]
+    fn a_centre_drop_joins_an_existing_stack() {
+        let (mut m, b) = one_beside_a_stack();
+        let plan = drop_at(&mut m, &b, 750.0, 300.0);
+        assert_eq!(plan.label, "Stack (3 windows)");
+        m.sync().unwrap();
+        for id in 1..=3 {
+            assert_eq!(b.frame(id), b.frame(1), "window {id}");
+        }
+    }
+
+    #[test]
+    fn a_centre_drop_within_its_own_stack_returns() {
+        let (mut m, b) = one_beside_a_stack();
+        drop_at(&mut m, &b, 750.0, 300.0); // 1 joins: all three in one stack
+        let (x, y) = b.frame(1).center();
+        let plan = drop_at(&mut m, &b, x, y);
+        assert_eq!((plan.action, plan.label.as_str()), (DropAction::Return, "Return (already stacked)"));
+    }
+
+    #[test]
+    fn an_edge_drop_takes_a_window_out_of_its_stack() {
+        let (mut m, b) = one_beside_a_stack();
+        drop_at(&mut m, &b, 750.0, 300.0);
+        let f = b.frame(1);
+        drop_at(&mut m, &b, f.x + 10.0, f.center().1);
+        assert!(b.frame(1).right() <= b.frame(2).x, "left of the rest");
+        assert_eq!(b.frame(2), b.frame(3), "the others stay stacked");
+    }
+
+    #[test]
+    fn a_centre_drop_stacks_across_monitors() {
+        let (mut m, b) = setup2(no_padding());
+        b.add_window_at(1, "A", Rect::new(100.0, 100.0, 300.0, 200.0));
+        b.add_window_at(2, "B", Rect::new(1100.0, 100.0, 300.0, 200.0));
+        m.sync().unwrap();
+        m.take_events();
+        let plan = drop_at(&mut m, &b, 1400.0, 300.0);
+        assert_eq!(plan.label, "Stack (2 windows)");
+        assert_eq!((b.frame(1), b.frame(2)), (M2, M2));
+        assert!(m.take_events().iter().any(|e| e.name == "window_moved"));
+    }
+
+    #[test]
+    fn a_plain_title_bar_drop_on_the_centre_stacks() {
+        let (mut m, b) = setup(no_padding());
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        hand_drag(&mut m, &b, 1, Rect::new(300.0, 100.0, 500.0, 600.0), (750.0, 300.0));
+        m.sync().unwrap();
+        assert_eq!(b.frame(1), Rect::new(0.0, 0.0, 1000.0, 600.0));
+        assert_eq!(b.frame(2), b.frame(1));
     }
 
     // ------------------------------------------------ plain drag & drop (i3 style)
@@ -2328,11 +2398,11 @@ mod tests {
     }
 
     #[test]
-    fn dropping_in_the_middle_of_a_window_swaps() {
+    fn dropping_off_centre_swaps() {
         let (mut m, b) = setup(Config::default());
         three(&mut m, &b);
         let third = 1000.0 / 3.0;
-        hand_drag(&mut m, &b, 1, Rect::new(300.0, 100.0, third, 600.0), (2.5 * third, 300.0));
+        hand_drag(&mut m, &b, 1, Rect::new(300.0, 100.0, third, 600.0), (2.28 * third, 300.0));
         assert!(near(b.frame(3), 0.0, 0.0, third, 600.0), "C {:?}", b.frame(3));
         assert!(near(b.frame(1), 2.0 * third, 0.0, third, 600.0), "A {:?}", b.frame(1));
         assert!(near(b.frame(2), third, 0.0, third, 600.0), "B untouched");
