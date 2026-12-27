@@ -125,7 +125,8 @@ laid out again:
 | drag a window's **top/bottom border** | the height split moves the same way (needs a window above/below to trade with) |
 | click the green zoom button | snaps back |
 
-While the button is held the window simply follows the pointer (no fighting, no jitter). Apps that refuse the exact
+While the button is held the window follows the pointer, and an overlay outlines where it would land and names the
+action (also for modifier drags). Apps that refuse the exact
 size (e.g. Terminal's character grid) are left alone. Floating windows move freely. The mouse button and pointer
 are *polled* (no extra permission); reaction time is `[general] poll_interval_ms` after you release (default 150).
 Set `lock_tiled = false` to let tiled windows be moved freely.

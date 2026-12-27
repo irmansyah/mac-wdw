@@ -58,6 +58,15 @@ pub struct DropPlan {
     pub label: String,
 }
 
+/// What the overlay shows while a tiled window is being dragged.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct Preview {
+    /// Screen coordinates, top-left origin (like window frames).
+    pub rect: Rect,
+    pub label: String,
+}
+
 /// The window being dragged.
 pub struct Dragged {
     pub id: WindowId,

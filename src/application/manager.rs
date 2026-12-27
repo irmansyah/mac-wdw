@@ -15,7 +15,7 @@ use super::layout_spec::{CompiledTree, FrameSpec, TreeSpec};
 use super::ports::WindowBackend;
 use super::protocol::Event;
 use crate::domain::command::{Command, Dimension, FloatMode, Selector};
-use crate::domain::drop::{apply, plan_drop, DropAction, DropPlan, Dragged, Scene, Screen, MIN_TILE};
+use crate::domain::drop::{apply, plan_drop, DropAction, DropPlan, Dragged, Preview, Scene, Screen, MIN_TILE};
 use crate::domain::geometry::{neighbor, Direction, Orientation, Rect};
 use crate::domain::mouse::{DragAction, MouseEvent, MousePhase, Pointer};
 use crate::domain::tree::{Side, SlotId, TilingTree};
@@ -92,6 +92,10 @@ pub struct WindowManager {
     /// tell "user dragged it" from "app refuses that size" and not fight the latter.
     settled: HashMap<WindowId, (Rect, Rect)>,
     drag: Option<Drag>,
+    /// Tiled window being moved by its title bar (no modifier).
+    held: Option<WindowId>,
+    /// What the overlay currently shows.
+    preview: Option<Preview>,
     /// Was the primary mouse button down at the previous poll?
     button_was_down: bool,
     /// How often we re-tried a tiled window that seems to refuse its size.
@@ -127,6 +131,8 @@ impl WindowManager {
             tree: CompiledTree::default(),
             settled: HashMap::new(),
             drag: None,
+            held: None,
+            preview: None,
             button_was_down: false,
             retries: HashMap::new(),
         };
@@ -136,6 +142,7 @@ impl WindowManager {
 
     /// Applies a (new) configuration without losing window state.
     pub fn reconfigure(&mut self, config: Config) -> Result<()> {
+        self.cancel_drag();
         let rules = config.rules.iter().map(CompiledRule::compile).collect::<Result<Vec<_>>>()?;
         let mut pinned = HashMap::new();
         for (ws, spec) in &config.monitors.assign {
@@ -179,6 +186,7 @@ impl WindowManager {
 
     /// Before exiting: bring every managed window to the centre of the main monitor.
     pub fn release_all(&mut self) {
+        self.cancel_drag();
         let main = self.monitors.iter().find(|m| m.main).map_or(self.focused_monitor, |m| m.id);
         let area = self.area_of(main);
         let windows: Vec<(WindowId, Rect)> = self.windows.values().map(|w| (w.id, w.frame)).collect();
@@ -257,6 +265,7 @@ impl WindowManager {
             return;
         }
         self.monitors = mons;
+        self.cancel_drag();
         self.assign_monitors();
         self.dirty = true;
         let n = self.monitors.len().to_string();
@@ -344,6 +353,7 @@ impl WindowManager {
         }
 
         self.reassign_dragged()?;
+        self.track_drag()?;
         self.enforce_tiling();
 
         if let Some(f) = self.backend.focused_window() {
@@ -475,6 +485,11 @@ impl WindowManager {
         }
         if self.drag.as_ref().is_some_and(|d| d.id == id) {
             self.drag = None;
+            self.set_preview(None);
+        }
+        if self.held == Some(id) {
+            self.held = None;
+            self.set_preview(None);
         }
         self.dirty = true;
         self.emit(Event::new("window_destroyed", id.to_string()).with("app", &w.app).with("workspace", &w.workspace));
@@ -1142,6 +1157,94 @@ impl WindowManager {
         Ok(())
     }
 
+    // --------------------------------------------------------- drop preview
+
+    fn set_preview(&mut self, preview: Option<Preview>) {
+        if self.preview != preview {
+            self.backend.show_preview(preview.as_ref());
+            self.preview = preview;
+        }
+    }
+
+    fn preview_drop(&mut self, id: WindowId, x: f64, y: f64) {
+        let preview = self.plan_drop(id, x, y).map(|p| Preview { rect: p.rect, label: p.label });
+        self.set_preview(preview);
+    }
+
+    fn cancel_drag(&mut self) {
+        self.held = None;
+        if self.drag.take().is_some() {
+            self.dirty = true;
+        }
+        self.set_preview(None);
+    }
+
+    /// Is a window being dragged? The daemon then calls [`Self::track_drag`]
+    /// much more often than it syncs.
+    pub fn title_drag_active(&self) -> bool {
+        self.held.is_some() || self.button_was_down
+    }
+
+    /// Follows a plain title-bar drag of a tiled window: shows the preview while
+    /// the button is held and performs the drop where it was released.
+    pub fn track_drag(&mut self) -> Result<()> {
+        if !self.config.layout.lock_tiled || self.drag.is_some() {
+            return Ok(());
+        }
+        let Some(p) = self.backend.pointer() else { return Ok(()) };
+        if !p.left_down {
+            let Some(id) = self.held.take() else { return Ok(()) };
+            self.set_preview(None);
+            self.drop_tiled(id, p.x, p.y)?;
+            self.button_was_down = false; // handled: not a second drop for `enforce_tiling`
+            return self.flush();
+        }
+        if self.held.is_none() {
+            self.held = self.find_held(p);
+        }
+        let Some(id) = self.held else { return Ok(()) };
+        let Some(frame) = self.backend.frame(id) else { return Ok(()) };
+        let target = self.tiled_targets().into_iter().find(|(i, _)| *i == id);
+        if target.is_some_and(|(_, t)| self.displacement(id, frame, t).1) {
+            // It is being resized after all: leave it to `enforce_tiling`.
+            self.held = None;
+            self.set_preview(None);
+            return Ok(());
+        }
+        if let Some(w) = self.windows.get_mut(&id) {
+            w.frame = frame;
+        }
+        self.preview_drop(id, p.x, p.y);
+        Ok(())
+    }
+
+    /// Has the window been moved, or resized, from where it was left? "Left"
+    /// means where we wanted it or what its app made of that.
+    fn displacement(&self, id: WindowId, f: Rect, target: Rect) -> (bool, bool) {
+        let got = self.settled.get(&id).map_or(target, |(_, got)| *got);
+        let moved = |r: Rect| (f.x - r.x).abs() > 6.0 || (f.y - r.y).abs() > 6.0;
+        let resized = |r: Rect| (f.w - r.w).abs() > 6.0 || (f.h - r.h).abs() > 6.0;
+        (moved(target) && moved(got), resized(target) && resized(got))
+    }
+
+    /// The tiled window under the pointer that was moved (not resized) by hand.
+    fn find_held(&mut self, p: Pointer) -> Option<WindowId> {
+        // The frame trails the pointer a little during a fast drag.
+        const SLACK: f64 = 100.0;
+        for (id, target) in self.tiled_targets() {
+            if self.windows.get(&id).map_or(true, |w| w.hidden || w.floating) {
+                continue;
+            }
+            let Some(f) = self.backend.frame(id) else { continue };
+            let under = p.x >= f.x - SLACK && p.x < f.right() + SLACK && p.y >= f.y - SLACK && p.y < f.bottom() + SLACK;
+            let (moved, resized) = self.displacement(id, f, target);
+            if under && moved && !resized {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     // ------------------------------------------------------- mouse dragging
 
     /// The window under a point; floating windows win over tiled ones.
@@ -1171,6 +1274,10 @@ impl WindowManager {
             MousePhase::Release => {
                 self.drag_update(ev.x, ev.y)?;
                 self.drag_finish(ev.x, ev.y)
+            }
+            MousePhase::Cancel => {
+                self.cancel_drag();
+                self.flush()
             }
         }
     }
@@ -1213,6 +1320,9 @@ impl WindowManager {
                     w.frame.x = nx;
                     w.frame.y = ny;
                 }
+                if d.tiled {
+                    self.preview_drop(d.id, x, y);
+                }
             }
             (DragAction::Resize, false) => {
                 let r = resize_rect(d.start_frame, dx, dy, d.left, d.top);
@@ -1252,6 +1362,7 @@ impl WindowManager {
 
     fn drag_finish(&mut self, x: f64, y: f64) -> Result<()> {
         let Some(d) = self.drag.take() else { return Ok(()) };
+        self.set_preview(None);
         if d.tiled && d.action == DragAction::Move {
             self.drop_tiled(d.id, x, y)?;
         }
@@ -2112,7 +2223,10 @@ mod tests {
         m.mouse(mouse(MousePhase::Press, DragAction::Move, sx, sy)).unwrap();
         m.mouse(mouse(MousePhase::Drag, DragAction::Move, x, y)).unwrap();
         let plan = m.plan_drop(1, x, y).unwrap();
+        let shown = Preview { rect: plan.rect, label: plan.label.clone() };
+        assert_eq!(b.preview(), Some(shown), "preview at ({x}, {y})");
         m.mouse(mouse(MousePhase::Release, DragAction::Move, x, y)).unwrap();
+        assert_eq!(b.preview(), None, "preview gone after release");
         let got = b.frame(1);
         assert!(got.approx_eq(&plan.rect, 1.5), "at ({x}, {y}): planned {:?}, got {got:?}", plan.rect);
         plan
@@ -2311,6 +2425,131 @@ mod tests {
         m.sync().unwrap();
         assert_eq!(b.frame(1), Rect::new(0.0, 0.0, 1000.0, 600.0));
         assert_eq!(b.frame(2), b.frame(1));
+    }
+
+    // --------------------------------------------------------- drop preview
+
+    /// Picks up window 1 of `pair` by its title bar and carries it over B.
+    fn pick_up(m: &mut WindowManager, b: &MockBackend) {
+        b.set_pointer(250.0, 10.0, true);
+        m.sync().unwrap();
+        b.set_window_frame(1, Rect::new(500.0, 290.0, 500.0, 600.0));
+        b.set_pointer(750.0, 300.0, true);
+        m.track_drag().unwrap();
+    }
+
+    #[test]
+    fn a_title_bar_drag_previews_and_drops_where_released() {
+        let (mut m, b) = setup(no_padding());
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        pick_up(&mut m, &b);
+        assert_eq!(b.preview().unwrap().label, "Stack (2 windows)");
+        assert!(m.title_drag_active());
+        b.set_pointer(990.0, 300.0, true);
+        m.track_drag().unwrap();
+        let shown = b.preview().unwrap();
+        assert_eq!(shown.label, "Split right");
+
+        b.set_pointer(990.0, 300.0, false);
+        m.track_drag().unwrap(); // no full sync needed
+        assert_eq!(b.preview(), None);
+        assert_eq!(b.frame(1), shown.rect);
+        b.set_pointer(100.0, 100.0, false); // moving on changes nothing
+        m.sync().unwrap();
+        assert_eq!(b.frame(1), shown.rect);
+        assert!(!m.title_drag_active());
+    }
+
+    #[test]
+    fn a_click_or_a_border_drag_shows_no_preview() {
+        let (mut m, b) = pair();
+        b.set_pointer(250.0, 10.0, true);
+        m.sync().unwrap();
+        assert_eq!(b.preview(), None, "click");
+        b.set_window_frame(1, Rect::new(0.0, 0.0, 600.0, 600.0));
+        b.set_pointer(600.0, 300.0, true);
+        m.sync().unwrap();
+        assert_eq!(b.preview(), None, "resize");
+    }
+
+    #[test]
+    fn a_window_that_keeps_its_own_size_still_gets_a_preview() {
+        let (mut m, b) = setup(no_padding());
+        b.add_window(1, "A", "");
+        b.set_stubborn(1); // stays 400x300 at (50, 50)
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        b.set_pointer(100.0, 60.0, true);
+        m.sync().unwrap();
+        b.set_window_frame(1, Rect::new(700.0, 290.0, 400.0, 300.0));
+        b.set_pointer(750.0, 300.0, true);
+        m.track_drag().unwrap();
+        assert_eq!(b.preview().unwrap().label, "Stack (2 windows)");
+    }
+
+    #[test]
+    fn a_move_that_turns_into_a_resize_loses_its_preview() {
+        let (mut m, b) = setup(no_padding());
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        pick_up(&mut m, &b);
+        b.set_window_frame(1, Rect::new(500.0, 290.0, 300.0, 600.0));
+        m.track_drag().unwrap();
+        assert_eq!(b.preview(), None);
+    }
+
+    #[test]
+    fn no_title_bar_preview_without_the_lock() {
+        let mut cfg = Config::default();
+        cfg.layout.lock_tiled = false;
+        let (mut m, b) = setup(cfg);
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        pick_up(&mut m, &b);
+        assert_eq!(b.preview(), None);
+    }
+
+    #[test]
+    fn the_preview_goes_away_when_the_drag_is_cancelled() {
+        let (mut m, b) = pair();
+        let press = mouse(MousePhase::Press, DragAction::Move, 100.0, 100.0);
+        let drag = mouse(MousePhase::Drag, DragAction::Move, 990.0, 300.0);
+        // the release is lost
+        m.mouse(press).unwrap();
+        m.mouse(drag).unwrap();
+        assert!(b.preview().is_some());
+        m.mouse(mouse(MousePhase::Cancel, DragAction::Move, 0.0, 0.0)).unwrap();
+        assert_eq!(b.preview(), None);
+        assert_eq!(b.frame(1), Rect::new(0.0, 0.0, 500.0, 600.0), "back home");
+        // reload, shutdown, closed window
+        for cancel in 0..3 {
+            let (mut m, b) = pair();
+            m.mouse(press).unwrap();
+            m.mouse(drag).unwrap();
+            match cancel {
+                0 => m.reconfigure(Config::default()).unwrap(),
+                1 => m.release_all(),
+                _ => {
+                    b.remove_window(1);
+                    m.sync().unwrap();
+                }
+            }
+            assert_eq!(b.preview(), None, "case {cancel}");
+        }
+    }
+
+    #[test]
+    fn floating_windows_have_no_preview() {
+        let (mut m, b) = pair();
+        m.execute(Command::Float { mode: FloatMode::On, selector: sel(&[1]) }).unwrap();
+        let (x, y) = b.frame(1).center();
+        m.mouse(mouse(MousePhase::Press, DragAction::Move, x, y)).unwrap();
+        m.mouse(mouse(MousePhase::Drag, DragAction::Move, x + 50.0, y)).unwrap();
+        assert_eq!(b.preview(), None);
     }
 
     // ------------------------------------------------ plain drag & drop (i3 style)

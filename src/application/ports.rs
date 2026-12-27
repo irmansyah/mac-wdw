@@ -1,5 +1,6 @@
 use anyhow::Result;
 
+use crate::domain::drop::Preview;
 use crate::domain::geometry::Rect;
 use crate::domain::monitor::Monitor;
 use crate::domain::mouse::Pointer;
@@ -23,6 +24,8 @@ pub trait WindowBackend {
     fn hide(&mut self, id: WindowId) -> Result<()>;
     /// Where hidden windows are parked (None = backend default).
     fn set_park_position(&mut self, _point: Option<(f64, f64)>) {}
+    /// Shows, moves or (with `None`) removes the drop preview overlay.
+    fn show_preview(&mut self, _preview: Option<&Preview>) {}
     fn focus(&mut self, id: WindowId) -> Result<()>;
     fn close(&mut self, id: WindowId) -> Result<()>;
     /// Asks an application to quit, as Cmd-Q would.

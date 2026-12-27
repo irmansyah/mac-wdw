@@ -16,6 +16,19 @@ pub mod mock;
 pub mod macos;
 #[cfg(target_os = "macos")]
 pub mod mouse_macos;
+#[cfg(target_os = "macos")]
+pub mod overlay_macos;
+
+/// Runs the daemon next to whatever the platform needs on the main thread.
+#[cfg(target_os = "macos")]
+pub fn run_app(daemon: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+    overlay_macos::run(daemon)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn run_app(daemon: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+    daemon()
+}
 
 /// Starts the global modifier+mouse listener (macOS event tap). Settings are
 /// shared so a config reload takes effect without restarting the tap.

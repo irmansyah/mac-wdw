@@ -8,6 +8,7 @@ use std::rc::Rc;
 use anyhow::{anyhow, Result};
 
 use crate::application::ports::WindowBackend;
+use crate::domain::drop::Preview;
 use crate::domain::geometry::Rect;
 use crate::domain::monitor::Monitor;
 use crate::domain::mouse::Pointer;
@@ -22,6 +23,8 @@ pub struct MockState {
     /// Windows that ignore resize requests (like apps with a minimum size).
     pub stubborn: HashSet<WindowId>,
     pub log: Vec<String>,
+    /// What the drop preview overlay shows.
+    pub preview: Option<Preview>,
 }
 
 /// Cheap to clone; clones share state so tests can inspect/drive the backend.
@@ -80,6 +83,10 @@ impl MockBackend {
             frame: Rect::new(50.0, 50.0, 400.0, 300.0),
         });
         s.focused = Some(id);
+    }
+
+    pub fn preview(&self) -> Option<Preview> {
+        self.0.borrow().preview.clone()
     }
 
     /// Simulates the mouse: position and whether the button is held.
@@ -144,6 +151,9 @@ impl WindowBackend for MockBackend {
         s.log.push(format!("hide {id}"));
         s.windows.iter_mut().find(|w| w.id == id).ok_or_else(|| anyhow!("no window {id}"))?.frame = off;
         Ok(())
+    }
+    fn show_preview(&mut self, preview: Option<&Preview>) {
+        self.0.borrow_mut().preview = preview.cloned();
     }
     fn focus(&mut self, id: WindowId) -> Result<()> {
         self.0.borrow_mut().focused = Some(id);
