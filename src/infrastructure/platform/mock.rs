@@ -8,7 +8,7 @@ use std::rc::Rc;
 use anyhow::{anyhow, Result};
 
 use crate::application::ports::WindowBackend;
-use crate::domain::drop::Preview;
+use crate::domain::drop::{Preview, PreviewStyle};
 use crate::domain::geometry::Rect;
 use crate::domain::monitor::Monitor;
 use crate::domain::mouse::Pointer;
@@ -25,6 +25,7 @@ pub struct MockState {
     pub log: Vec<String>,
     /// What the drop preview overlay shows.
     pub preview: Option<Preview>,
+    pub style: Option<PreviewStyle>,
 }
 
 /// Cheap to clone; clones share state so tests can inspect/drive the backend.
@@ -89,6 +90,10 @@ impl MockBackend {
         self.0.borrow().preview.clone()
     }
 
+    pub fn style(&self) -> Option<PreviewStyle> {
+        self.0.borrow().style
+    }
+
     /// Simulates the mouse: position and whether the button is held.
     pub fn set_pointer(&self, x: f64, y: f64, left_down: bool) {
         self.0.borrow_mut().pointer = Some(Pointer { x, y, left_down });
@@ -151,6 +156,9 @@ impl WindowBackend for MockBackend {
         s.log.push(format!("hide {id}"));
         s.windows.iter_mut().find(|w| w.id == id).ok_or_else(|| anyhow!("no window {id}"))?.frame = off;
         Ok(())
+    }
+    fn set_preview_style(&mut self, style: PreviewStyle) {
+        self.0.borrow_mut().style = Some(style);
     }
     fn show_preview(&mut self, preview: Option<&Preview>) {
         self.0.borrow_mut().preview = preview.cloned();

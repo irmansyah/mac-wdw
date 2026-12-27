@@ -183,6 +183,19 @@ mod tests {
     }
 
     #[test]
+    fn drop_preview_and_minimum_size_parse() {
+        let c = parse("[layout]\nmin_width = 400\n[drop_preview]\nenabled = false\nfill_color = \"#11223344\"").unwrap();
+        assert_eq!((c.layout.min_width, c.layout.min_height), (400, 200), "unset keys keep defaults");
+        assert!(!c.drop_preview.enabled);
+        let fill = c.drop_preview.style().unwrap().fill;
+        assert_eq!((fill.r, fill.a), (17.0 / 255.0, 68.0 / 255.0));
+        for bad in ["red", "#12345", "#GG0000", "#\u{e9}0000"] {
+            assert!(bad.parse::<crate::domain::drop::Color>().is_err(), "{bad}");
+        }
+        assert!(parse("[drop_preview]\ncolour = \"#000000\"").is_err());
+    }
+
+    #[test]
     fn unknown_keys_are_rejected() {
         assert!(parse("[gaps]\ninnr = 3").is_err());
     }

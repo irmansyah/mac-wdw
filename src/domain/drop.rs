@@ -10,8 +10,6 @@ use super::workspace::Workspace;
 const EDGE: f64 = 0.20;
 /// Width and height of the central zone, as a share of the target.
 const CENTER: f64 = 0.30;
-/// A split may not shrink a window below this (width, height).
-pub const MIN_TILE: (f64, f64) = (300.0, 200.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Zone {
@@ -65,6 +63,41 @@ pub struct Preview {
     /// Screen coordinates, top-left origin (like window frames).
     pub rect: Rect,
     pub label: String,
+}
+
+/// An sRGB color, components from 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct Color {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+impl std::str::FromStr for Color {
+    type Err = String;
+    /// `"#RRGGBB"` or `"#RRGGBBAA"`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("invalid color '{s}' (\"#RRGGBB\" or \"#RRGGBBAA\")");
+        let hex = s.strip_prefix('#').ok_or_else(bad)?;
+        if !matches!(hex.len(), 6 | 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(bad());
+        }
+        let part = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).map(|v| v as f64 / 255.0).map_err(|_| bad());
+        Ok(Self { r: part(0)?, g: part(2)?, b: part(4)?, a: if hex.len() == 8 { part(6)? } else { 1.0 } })
+    }
+}
+
+/// Colors of the drop preview overlay.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct PreviewStyle {
+    pub fill: Color,
+    pub border: Color,
+    pub text: Color,
+    /// Background behind the label.
+    pub label: Color,
 }
 
 /// The window being dragged.

@@ -28,7 +28,7 @@ use core_graphics::window::{
 };
 
 use crate::application::ports::WindowBackend;
-use crate::domain::drop::Preview;
+use crate::domain::drop::{Preview, PreviewStyle};
 use crate::domain::geometry::Rect;
 use crate::domain::monitor::Monitor;
 use crate::domain::mouse::Pointer;
@@ -188,6 +188,8 @@ pub struct MacBackend {
     bundle_ids: HashMap<i32, String>,
     self_pid: i32,
     park: Option<(f64, f64)>,
+    /// Set by the manager before the first preview.
+    style: Option<PreviewStyle>,
 }
 
 impl MacBackend {
@@ -205,6 +207,7 @@ impl MacBackend {
             bundle_ids: HashMap::new(),
             self_pid: std::process::id() as i32,
             park: None,
+            style: None,
         })
     }
 
@@ -384,8 +387,13 @@ impl WindowBackend for MacBackend {
         self.park = point;
     }
 
+    fn set_preview_style(&mut self, style: PreviewStyle) {
+        self.style = Some(style);
+    }
+
     fn show_preview(&mut self, preview: Option<&Preview>) {
-        super::overlay_macos::show(preview.cloned());
+        let Some(style) = self.style else { return };
+        super::overlay_macos::show(preview.cloned(), style);
     }
 
     fn focus(&mut self, id: WindowId) -> Result<()> {

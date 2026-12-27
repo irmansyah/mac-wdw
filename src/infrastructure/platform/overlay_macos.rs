@@ -20,7 +20,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-use crate::domain::drop::Preview;
+use crate::domain::drop::{Color, Preview, PreviewStyle};
 
 /// Runs `daemon` on its own thread and AppKit on this (the main) one. The
 /// process exits when the daemon returns or panics, so launchd can restart it.
@@ -45,11 +45,11 @@ pub fn run(daemon: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
 }
 
 /// Shows, moves or (with `None`) hides the preview.
-pub fn show(preview: Option<Preview>) {
+pub fn show(preview: Option<Preview>, style: PreviewStyle) {
     DispatchQueue::main().exec_async(move || {
         let Some(mtm) = MainThreadMarker::new() else { return };
         OVERLAY.with_borrow_mut(|overlay| match preview {
-            Some(p) => overlay.get_or_insert_with(|| Overlay::new(mtm)).show(&p),
+            Some(p) => overlay.get_or_insert_with(|| Overlay::new(mtm)).show(&p, style),
             None => {
                 if let Some(o) = overlay {
                     o.panel.orderOut(None);
@@ -73,8 +73,8 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
 }
 
-fn color(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
-    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, a)
+fn color(c: Color) -> Retained<NSColor> {
+    NSColor::colorWithSRGBRed_green_blue_alpha(c.r, c.g, c.b, c.a)
 }
 
 impl Overlay {
@@ -105,15 +105,11 @@ impl Overlay {
         let outline = NSBox::initWithFrame(NSBox::alloc(mtm), zero);
         outline.setBoxType(NSBoxType::Custom);
         outline.setTitlePosition(NSTitlePosition::NoTitle);
-        outline.setFillColor(&color(0.20, 0.55, 1.0, 0.25));
-        outline.setBorderColor(&color(0.20, 0.55, 1.0, 0.95));
         outline.setBorderWidth(3.0);
         outline.setCornerRadius(10.0);
 
         let label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
         label.setFont(Some(&NSFont::boldSystemFontOfSize(18.0)));
-        label.setTextColor(Some(&NSColor::whiteColor()));
-        label.setBackgroundColor(Some(&color(0.0, 0.0, 0.0, 0.75)));
         label.setDrawsBackground(true);
         label.setAlignment(NSTextAlignment::Center);
 
@@ -124,7 +120,11 @@ impl Overlay {
         Self { panel, outline, label }
     }
 
-    fn show(&mut self, p: &Preview) {
+    fn show(&mut self, p: &Preview, style: PreviewStyle) {
+        self.outline.setFillColor(&color(style.fill));
+        self.outline.setBorderColor(&color(style.border));
+        self.label.setTextColor(Some(&color(style.text)));
+        self.label.setBackgroundColor(Some(&color(style.label)));
         // Cocoa counts from the bottom of the primary display, which is the main CG display.
         let r = p.rect.to_cocoa(CGDisplay::main().bounds().size.height);
         self.label.setStringValue(&NSString::from_str(&p.label));

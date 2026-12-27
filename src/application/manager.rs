@@ -15,7 +15,7 @@ use super::layout_spec::{CompiledTree, FrameSpec, TreeSpec};
 use super::ports::WindowBackend;
 use super::protocol::Event;
 use crate::domain::command::{Command, Dimension, FloatMode, Selector};
-use crate::domain::drop::{apply, plan_drop, DropAction, DropPlan, Dragged, Preview, Scene, Screen, MIN_TILE};
+use crate::domain::drop::{apply, plan_drop, DropAction, DropPlan, Dragged, Preview, Scene, Screen};
 use crate::domain::geometry::{neighbor, Direction, Orientation, Rect};
 use crate::domain::mouse::{DragAction, MouseEvent, MousePhase, Pointer};
 use crate::domain::tree::{Side, SlotId, TilingTree};
@@ -160,8 +160,10 @@ impl WindowManager {
                 }
             }
         }
+        let style = config.drop_preview.style().map_err(anyhow::Error::msg)?;
         self.rules = rules;
         self.pinned = pinned;
+        self.backend.set_preview_style(style);
         self.backend.set_park_position(config.layout.park_position.map(|[x, y]| (x, y)));
         self.config = config;
 
@@ -1123,7 +1125,7 @@ impl WindowManager {
             screens,
             tiles: tiles.iter().map(|w| (w.id, w.frame)).collect(),
             accordion_pad: self.accordion_pad(),
-            min_tile: MIN_TILE,
+            min_tile: (self.config.layout.min_width as f64, self.config.layout.min_height as f64),
         };
         plan_drop(&scene, &self.dragged(id)?, x, y)
     }
@@ -1167,7 +1169,8 @@ impl WindowManager {
     }
 
     fn preview_drop(&mut self, id: WindowId, x: f64, y: f64) {
-        let preview = self.plan_drop(id, x, y).map(|p| Preview { rect: p.rect, label: p.label });
+        let plan = self.config.drop_preview.enabled.then(|| self.plan_drop(id, x, y)).flatten();
+        let preview = plan.map(|p| Preview { rect: p.rect, label: p.label });
         self.set_preview(preview);
     }
 
@@ -2550,6 +2553,73 @@ mod tests {
         m.mouse(mouse(MousePhase::Press, DragAction::Move, x, y)).unwrap();
         m.mouse(mouse(MousePhase::Drag, DragAction::Move, x + 50.0, y)).unwrap();
         assert_eq!(b.preview(), None);
+    }
+
+    // ------------------------------------------------------- preview config
+
+    #[test]
+    fn a_disabled_preview_shows_nothing_but_drops_the_same() {
+        let mut cfg = no_padding();
+        cfg.drop_preview.enabled = false;
+        let (mut m, b) = setup(cfg);
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        m.mouse(mouse(MousePhase::Press, DragAction::Move, 100.0, 100.0)).unwrap();
+        m.mouse(mouse(MousePhase::Drag, DragAction::Move, 750.0, 300.0)).unwrap();
+        assert_eq!(b.preview(), None, "modifier drag");
+        m.mouse(mouse(MousePhase::Release, DragAction::Move, 750.0, 300.0)).unwrap();
+        assert_eq!(b.frame(1), b.frame(2), "stacked all the same");
+
+        let f = b.frame(1);
+        b.set_pointer(250.0, 10.0, true);
+        m.sync().unwrap();
+        b.set_window_frame(1, Rect::new(500.0, 290.0, f.w, f.h));
+        b.set_pointer(750.0, 300.0, true);
+        m.track_drag().unwrap();
+        assert_eq!(b.preview(), None, "title-bar drag");
+    }
+
+    #[test]
+    fn the_minimum_size_comes_from_the_config() {
+        // A over B, each 1000x300; A goes beside B
+        let beside = |min_width| {
+            let mut cfg = Config::default();
+            cfg.layout.min_width = min_width;
+            let (mut m, b) = pair();
+            m.reconfigure(Config { gaps: m.config.gaps.clone(), ..cfg }).unwrap();
+            m.execute(Command::Flip).unwrap();
+            drop_at(&mut m, &b, 990.0, 450.0).action
+        };
+        assert_eq!(beside(600), DropAction::Stack { target: 2 }, "500px is too narrow");
+        assert_eq!(beside(500), DropAction::Split { target: 2, side: Direction::Right });
+        assert_eq!(beside(0), DropAction::Split { target: 2, side: Direction::Right });
+        // A beside B, each 500x600; A goes under B
+        let under = |min_height| {
+            let mut cfg = Config::default();
+            cfg.layout.min_height = min_height;
+            let (mut m, b) = setup(cfg);
+            b.add_window(1, "A", "");
+            b.add_window(2, "B", "");
+            m.sync().unwrap();
+            drop_at(&mut m, &b, 750.0, 590.0).action
+        };
+        assert_eq!(under(400), DropAction::Stack { target: 2 }, "300px is too low");
+        assert_eq!(under(300), DropAction::Split { target: 2, side: Direction::Down });
+    }
+
+    #[test]
+    fn reload_applies_colors_and_a_bad_one_changes_nothing() {
+        let (mut m, b) = setup(Config::default());
+        let red = "#FF0000".parse().unwrap();
+        let mut cfg = Config::default();
+        cfg.drop_preview.fill_color = "#FF0000".into();
+        m.reconfigure(cfg.clone()).unwrap();
+        assert_eq!(b.style().unwrap().fill, red);
+        cfg.drop_preview.fill_color = "blue".into();
+        let err = m.reconfigure(cfg).unwrap_err().to_string();
+        assert!(err.contains("fill_color"), "{err}");
+        assert_eq!(b.style().unwrap().fill, red);
     }
 
     // ------------------------------------------------ plain drag & drop (i3 style)

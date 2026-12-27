@@ -107,6 +107,23 @@ It describes, per workspace, a tree of containers and window *slots*:
   `floating_defaults` applies to every other window that opens floating.
 * Precedence for a new window: `ignore` rule > JSON floating > JSON slot > `[[rules]]` > `default_layout`.
 
+## Drop preview and minimum size
+
+```toml
+[layout]
+min_width  = 300   # an edge drop never splits a window below this; 0 = no limit
+min_height = 200
+
+[drop_preview]
+enabled      = true
+fill_color   = "#338CFF40"   # "#RRGGBB" or "#RRGGBBAA" (AA = opacity)
+border_color = "#338CFFF2"
+text_color   = "#FFFFFF"
+label_color  = "#000000BF"   # behind the text
+```
+
+The values shown are the defaults. `mac-wdw reload` applies changes.
+
 ## Tiled windows behave like i3
 
 With `[layout] lock_tiled = true` (default) a tiled window never stays where you leave it. Grab it with the
@@ -117,7 +134,7 @@ laid out again:
 |---|---|
 | drop it on the **centre** of another window (middle 30% × 30%) | they share an accordion (stack) |
 | drop it on another window's **left / right / top / bottom edge** (outer 20%) | it is inserted beside that window, or beside the whole stack it is in |
-| the same, but a window would end up under 300×200 | it is stacked instead |
+| the same, but a window would end up under `min_width` × `min_height` | it is stacked instead |
 | drop it **anywhere else on** another window | the two swap places |
 | drop it on another monitor | the same zones apply to a window there; an empty monitor takes it |
 | drop it anywhere else | it returns to its own place |

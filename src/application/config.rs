@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::domain::drop::PreviewStyle;
 use crate::domain::mouse::{MouseButton, MouseSettings};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -14,6 +15,7 @@ pub struct Config {
     pub gaps: Gaps,
     pub layout: Layout,
     pub mouse: Mouse,
+    pub drop_preview: DropPreview,
     pub monitors: Monitors,
     /// Window rules, applied once when a window first appears (first match wins).
     pub rules: Vec<Rule>,
@@ -70,11 +72,52 @@ pub struct Layout {
     pub accordion_padding: u32,
     /// Where hidden windows are parked, as `[x, y]` in screen coordinates.
     pub park_position: Option<[f64; 2]>,
+    /// Dropping on an edge never splits a window below this size (px); the
+    /// windows are stacked instead. 0 removes the limit.
+    pub min_width: u32,
+    pub min_height: u32,
 }
 
 impl Default for Layout {
     fn default() -> Self {
-        Self { lock_tiled: true, accordion_padding: 30, park_position: None }
+        Self { lock_tiled: true, accordion_padding: 30, park_position: None, min_width: 300, min_height: 200 }
+    }
+}
+
+/// The overlay shown while a tiled window is dragged. Colors are `"#RRGGBB"`
+/// or `"#RRGGBBAA"` (AA = opacity).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DropPreview {
+    pub enabled: bool,
+    pub fill_color: String,
+    pub border_color: String,
+    pub text_color: String,
+    /// Background behind the label.
+    pub label_color: String,
+}
+
+impl Default for DropPreview {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fill_color: "#338CFF40".into(),
+            border_color: "#338CFFF2".into(),
+            text_color: "#FFFFFF".into(),
+            label_color: "#000000BF".into(),
+        }
+    }
+}
+
+impl DropPreview {
+    pub fn style(&self) -> Result<PreviewStyle, String> {
+        let parse = |key: &str, value: &str| value.parse().map_err(|e| format!("[drop_preview] {key}: {e}"));
+        Ok(PreviewStyle {
+            fill: parse("fill_color", &self.fill_color)?,
+            border: parse("border_color", &self.border_color)?,
+            text: parse("text_color", &self.text_color)?,
+            label: parse("label_color", &self.label_color)?,
+        })
     }
 }
 
