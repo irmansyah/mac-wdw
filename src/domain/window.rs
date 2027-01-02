@@ -30,3 +30,9 @@ pub struct Window {
     /// Parked off-screen because its workspace is not visible.
     pub hidden: bool,
 }
+
+/// macOS authentication prompts (Touch ID / password). They are listed, but
+/// never tiled or parked.
+pub fn is_system_dialog(app: &str) -> bool {
+    app == "coreautha"
+}

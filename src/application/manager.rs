@@ -20,7 +20,7 @@ use crate::domain::geometry::{neighbor, Direction, Orientation, Rect};
 use crate::domain::mouse::{DragAction, MouseEvent, MousePhase, Pointer};
 use crate::domain::tree::{Side, SlotId, TilingTree};
 use crate::domain::monitor::{fit_into, monitor_at, resolve_monitor, sorted, Monitor, MonitorId, MonitorTarget};
-use crate::domain::window::{Window, WindowId, WindowInfo};
+use crate::domain::window::{is_system_dialog, Window, WindowId, WindowInfo};
 use crate::domain::workspace::Workspace;
 
 struct CompiledRule {
@@ -372,6 +372,8 @@ impl WindowManager {
                         match shown {
                             Some(m) => self.focus_monitor_id(m),
                             // The user activated a window of a hidden workspace (e.g. Cmd-Tab).
+                            // A system dialog never pulls us to its workspace.
+                            None if self.is_dialog(f) => {}
                             None => self.switch_workspace(&ws)?,
                         }
                     }
@@ -412,6 +414,10 @@ impl WindowManager {
         Ok(())
     }
 
+    fn is_dialog(&self, id: WindowId) -> bool {
+        self.windows.get(&id).is_some_and(|w| is_system_dialog(&w.app))
+    }
+
     fn on_new_window(&mut self, info: WindowInfo) {
         let rule = self.rules.iter().find(|r| r.matches(&info.app, &info.app_id, &info.title));
         if rule.is_some_and(|r| r.ignore) {
@@ -429,7 +435,9 @@ impl WindowManager {
 
         // Precedence: window_tree.json floating entry > window_tree.json slot >
         // [[rules]] > default_layout.
+        let dialog = is_system_dialog(&info.app);
         let (ws_name, floating, float_spec) = match self.tree.floating_for(&info.app, &info.app_id, &info.title) {
+            _ if dialog => (landing, true, None),
             Some(f) => (f.workspace.clone().unwrap_or(landing), true, Some(f.frame.clone())),
             None => {
                 let floating = rule_floating.unwrap_or(self.config.general.default_layout == DefaultLayout::Floating);
@@ -527,7 +535,9 @@ impl WindowManager {
                     .with("workspace", &w.workspace);
                 let ws = w.workspace.clone();
                 let idx = self.ws_index(&ws);
-                self.workspaces[idx].last_focused = Some(id);
+                if !self.is_dialog(id) {
+                    self.workspaces[idx].last_focused = Some(id);
+                }
                 self.emit(ev);
             }
         }
@@ -762,7 +772,7 @@ impl WindowManager {
 
     fn set_floating(&mut self, id: WindowId, floating: bool) {
         let Some(w) = self.windows.get_mut(&id) else { return };
-        if w.floating == floating {
+        if w.floating == floating || is_system_dialog(&w.app) {
             return;
         }
         w.floating = floating;
@@ -810,7 +820,7 @@ impl WindowManager {
                             acts.push(Act::Place(id, r));
                         }
                     }
-                    for w in self.windows.values().filter(|w| w.workspace == ws.name && w.floating) {
+                    for w in self.windows.values().filter(|w| w.workspace == ws.name && w.floating && !is_system_dialog(&w.app)) {
                         let fitted = fit_into(w.frame, frame);
                         if w.hidden || !w.frame.approx_eq(&fitted, 0.5) {
                             acts.push(Act::Place(w.id, fitted));
@@ -818,7 +828,7 @@ impl WindowManager {
                     }
                 }
                 None => {
-                    for w in self.windows.values().filter(|w| w.workspace == ws.name && !w.hidden) {
+                    for w in self.windows.values().filter(|w| w.workspace == ws.name && !w.hidden && !is_system_dialog(&w.app)) {
                         acts.push(Act::Hide(w.id));
                     }
                 }
@@ -2993,6 +3003,34 @@ mod tests {
             assert!((b.frame(id).w - 1000.0 / 3.0).abs() < 1e-6, "window {id}: {:?}", b.frame(id));
         }
     }
+    #[test]
+    fn system_dialogs_are_listed_but_left_alone() {
+        let (mut m, b) = setup(Config::default());
+        b.add_window(1, "A", "");
+        b.add_window(2, "B", "");
+        m.sync().unwrap();
+        b.add_window(9, "coreautha", "");
+        m.sync().unwrap();
+        m.execute(Command::Float { mode: FloatMode::Off, selector: sel(&[9]) }).unwrap();
+        let out = m.execute(Command::ListWindows { selector: sel(&[9]) }).unwrap().unwrap();
+        assert!(out.contains("\"floating\": true"), "{out}");
+        assert_eq!(b.frame(9), Rect::new(50.0, 50.0, 400.0, 300.0));
+
+        b.remove_window(9);
+        m.sync().unwrap();
+        assert_eq!(b.0.borrow().focused, Some(2), "back to the previous window");
+
+        b.add_window(9, "coreautha", "");
+        m.sync().unwrap();
+        m.execute(Command::Workspace { name: "2".into() }).unwrap();
+        b.add_window(3, "C", "");
+        m.sync().unwrap();
+        b.0.borrow_mut().focused = Some(9);
+        m.sync().unwrap();
+        assert_eq!(status(&mut m)["workspace"], "2");
+        assert_eq!(b.count("hide 9"), 0);
+    }
+
     #[test]
     fn quits_the_app_only_with_its_last_window() {
         let (mut m, b) = setup(Config::default());

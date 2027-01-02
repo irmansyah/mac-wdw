@@ -32,7 +32,7 @@ use crate::domain::drop::{Preview, PreviewStyle};
 use crate::domain::geometry::Rect;
 use crate::domain::monitor::Monitor;
 use crate::domain::mouse::Pointer;
-use crate::domain::window::{WindowId, WindowInfo};
+use crate::domain::window::{is_system_dialog, WindowId, WindowInfo};
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -233,9 +233,7 @@ impl MacBackend {
                     .and_then(|v| v.downcast::<CFNumber>())
                     .and_then(|n| n.to_i64())
             };
-            if num("kCGWindowLayer") != Some(0) {
-                continue;
-            }
+            let layer = num("kCGWindowLayer");
             let Some(pid) = num("kCGWindowOwnerPID").map(|p| p as i32) else { continue };
             if pid == self.self_pid {
                 continue;
@@ -245,6 +243,10 @@ impl MacBackend {
                 .and_then(|v| v.downcast::<CFString>())
                 .map(|s| s.to_string())
                 .unwrap_or_default();
+            // System prompts live far above the normal layer.
+            if layer != Some(0) && !is_system_dialog(&name) {
+                continue;
+            }
             seen.entry(pid).or_insert(name);
         }
         seen.into_iter().collect()
